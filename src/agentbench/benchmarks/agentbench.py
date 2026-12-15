@@ -58,10 +58,14 @@ class AgentbenchInstance(Instance):
     
     def remove_agents_md_files(self, env: Environment) -> None:
         env.execute(
-            r'find . -type f \( -name "AGENTS.md" -o -name "CLAUDE.md" \) -print -delete',
+            r'find . -type f \( -name "AGENTS.md" -o -name "CLAUDE.md" -o -name "GEMINI.md" -o -name ".cursorrules" -o -name ".windsurfrules" \) -print -delete',
             timeout=False,
         )
         env.execute("rm -rf .github", timeout=False) # Copilot agents.md files
+        env.execute(
+            r'find . -type d \( -name ".agents" -o -name ".claude" -o -name ".codex" -o -name ".copilot" -o -name ".cursor" -o -name ".gemini" -o -name ".qwen" \) -prune -exec rm -rf {} +',
+            timeout=False,
+        )
 
     def remove_docs(self, env: Environment) -> None:
         """Remove documentation files and folders from the repo, but keep AGENTS.md/CLAUDE.md."""

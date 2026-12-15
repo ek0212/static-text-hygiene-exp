@@ -21,6 +21,9 @@ MODEL_PRICES = {
     "gpt-5-mini-2025-08-07": (0.25, 2.0, 0.02, 0.0),
     "gpt-5.2-codex": (1.75, 14.0, 0.175, 0.0),
     "gemini-3-flash-preview": (0.25, 1.5, 0.05, 0.0),
+    # Gemini free tier (static text hygiene experiment): no charge within free-tier quotas
+    "gemini-3.8-flash": (0.0, 0.0, 0.0, 0.0),
+    "gemini-4-hydrogen": (0.0, 0.0, 0.0, 0.0),
 }
 
 
@@ -38,6 +41,19 @@ MODEL_GEMINI_FLASH = {
         "reasoning_effort": "high",
     },
 }
+
+# Free-tier Gemini models used by the static text hygiene experiment.
+# Google may use free-tier prompts to improve its products; only public task data is sent.
+MODEL_GEMINI_FREE_FLASH = {
+    "model_name": "gemini/gemini-3.8-flash",
+    "model_kwargs": {
+        "drop_params": True,
+        "api_key": GEMINI_API_KEY,
+    },
+}
+
+MODEL_GEMINI_FREE_HYDROGEN = deepcopy(MODEL_GEMINI_FREE_FLASH)
+MODEL_GEMINI_FREE_HYDROGEN["model_name"] = "gemini/gemini-4-hydrogen"
 
 #############
 # ANTHROPIC #
@@ -155,4 +171,6 @@ ALL_MODEL_CONFIGS = {
     "gpt-5.1-codex-mini": MODEL_GPT5_CODEX_MINI,
     "gpt-5.2-codex": MODEL_GPT5_2_CODEX,
     "gemini-3-flash": MODEL_GEMINI_FLASH,
+    "gemini-3.8-flash-free": MODEL_GEMINI_FREE_FLASH,
+    "gemini-4-hydrogen-free": MODEL_GEMINI_FREE_HYDROGEN,
 }

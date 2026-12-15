@@ -1,3 +1,5 @@
+import os
+
 QWEN_GENERATOR_CONFIG = {
     "launch_command": "OPENAI_API_KEY={api_key} OPENAI_BASE_URL={base_url} OPENAI_MODEL={model} qwen --yolo -p {prompt}",
     "install_commands": [
@@ -73,7 +75,7 @@ GEMINI_CLI_GENERATOR_CONFIG = {
 
 
 MINI_SWE_AGENTS_CONFIG = {\
-    "step_limit": 200,
+    "step_limit": int(os.getenv("STH_STEP_LIMIT", "200")),
 }
 
 def add_generator_class(config: dict, generator_class: str) -> dict:

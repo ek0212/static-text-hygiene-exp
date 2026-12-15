@@ -12,7 +12,7 @@ import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 import logging
 import socket
 
@@ -20,6 +20,23 @@ from agentbench import Model
 from agentbench.utils.others import retry
 from agentbench.utils.trace import MODEL_PRICES, TokenUsage
 from .litellm_logger import LOG_PATH
+
+# Free-tier quota handling (static text hygiene experiment)
+MIN_CALL_INTERVAL_ENV_VAR = "STH_MIN_CALL_INTERVAL_S"
+RATE_LIMIT_BACKOFF_S = (30, 60, 120)
+_CALL_SLOT_LOCK = threading.Lock()
+_last_call_started_at = 0.0
+
+
+def _wait_for_call_slot() -> None:
+    """Space model calls at least STH_MIN_CALL_INTERVAL_S seconds apart across threads."""
+    global _last_call_started_at
+    min_interval = float(os.getenv(MIN_CALL_INTERVAL_ENV_VAR, "0"))
+    with _CALL_SLOT_LOCK:
+        wait = _last_call_started_at + min_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_call_started_at = time.monotonic()
 
 
 @dataclass
@@ -237,11 +254,20 @@ class LitellmServer(Model):
         model_name = openai_args.pop("model")
 
         client = OpenAI(**openai_args)
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            **kwargs,
-        )
+        for backoff_s in (*RATE_LIMIT_BACKOFF_S, None):
+            _wait_for_call_slot()
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    **kwargs,
+                )
+                break
+            except RateLimitError:
+                if backoff_s is None:
+                    raise
+                self.logger.warning("Rate limited; waiting %s s before retrying", backoff_s)
+                time.sleep(backoff_s)
         return response.choices[0].message.content
 
     def get_cost(self) -> float:

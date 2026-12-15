@@ -27,6 +27,7 @@ from agentbench.generators import get_generator
 from agentbench.benchmarks import get_benchmark
 from agentbench.utils.log import add_file_handler, logger
 from agentbench.utils.io_utils import save_traj, _compute_run_directory
+from agentbench.isolation import apply_isolation, isolation_enabled
 
 from configs import (
     ALL_GENERATOR_CONFIGS,
@@ -333,6 +334,18 @@ def process_instance(
             # Commit all changes so far to have a clean state
             env.execute("git add .")
             env.execute('git commit -m "Prepare environment for execution"')
+
+            # Static text hygiene experiment: fail closed unless the sandbox is isolated
+            if isolation_enabled():
+                update_instance_metrics(
+                    instance.instance_id,
+                    status="Isolating",
+                    cost=_get_instance_cost(model, generator),
+                    done=False,
+                )
+                extra_info["isolation"] = apply_isolation(
+                    env, getattr(env, "expected_context_sha256", None)
+                )
 
             # Solve the instance itself
             generator = get_generator(

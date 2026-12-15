@@ -28,10 +28,11 @@ your_command_here
 </format_example>
 
 Failure to follow these rules will cause your response to be rejected.
-
+{% if agents_md.strip() %}
 ----- Context from AGENTS.md -----
 {{agents_md}}
 ----- End of AGENTS.md -----
+{% endif %}
 """
 
 INSTANCE_TEMPLATE = """|
@@ -208,6 +209,8 @@ class DefaultAgent(Generator):
 
     def _read_agents_md(self) -> str:
         result = self.env.execute("cat AGENTS.md", timeout=False)
+        if result.get("returncode", 1) != 0:
+            return ""  # No context file: inject nothing rather than the cat error text
         return result.get("output", "")
 
     def _process_logs(self):

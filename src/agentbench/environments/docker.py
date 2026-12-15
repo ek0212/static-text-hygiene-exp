@@ -13,7 +13,7 @@ from typing import Any, Callable
 import posixpath
 
 from agentbench import Environment
-
+from agentbench.isolation import docker_network
 
 class BaseDockerEnvironment:
     """Base class for Docker environments that provides apply_patch script setup."""
@@ -83,7 +83,7 @@ class DockerEnvironment(BaseDockerEnvironment, Environment):
             "run",
             "-d",
             #"--add-host=host.docker.internal:172.17.0.1",
-            "--network=host",
+            f"--network={docker_network()}",
             "--name",
             container_name,
             "-w",

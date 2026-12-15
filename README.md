@@ -1,149 +1,83 @@
-# AGENTBench Harness
+# Static Text Hygiene Pilot
 
-This repository contains the harness used in our paper for evaluating coding agents with different repository-level context settings (`NONE`, `LLM`, `HUMAN`) on:
+Tests whether applying the static text hygiene skill (`skill/SKILL.md`) to a repository's agent instruction file changes coding-agent outcomes. mini-SWE-agent solves public [CTXbench](https://huggingface.co/datasets/eth-sri/agentbench) tasks in three arms:
 
-- AGENTBench datasets (for example `eth-sri/agentbench`)
-- SWE-Bench Lite datasets (for example `SWE-bench/SWE-bench_Lite`)
+| Arm | Agent receives |
+|---|---|
+| `original` | The developer-written `AGENTS.md`/`CLAUDE.md` for the task |
+| `cleaned` | That file after a sandboxed run of the skill |
+| `none` | No context file |
 
-The design follows the paper pipeline (Figure 1): generate context/instructions, run an autonomous coding agent, evaluate produced patches with tests, then analyze traces and costs.
+Built on the [AgentBench harness](https://github.com/eth-sri/agentbench) (pinned at `da299c4`, original README in `UPSTREAM_README.md`). Uses the free Gemini API tier. Results from the pilot are exploratory.
 
-## Quick Start
+## Isolation
 
-### 1) Install dependencies
+Your own agent setup (`~/.agents`, Copilot, Claude, Codex, any `AGENTS.md`) must never reach the cleaner or the agent. The run fails closed if it does.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
+| Check | Where |
+|---|---|
+| Host has no personal instruction files, empty mini-swe-agent config, no `MSWEA_CONFIG_DIR` | `gates preflight` |
+| Canary `AGENTS.md` files planted in `~`, `~/.agents` and the repo's parent for the whole run; the token must never appear in output | `gates plant_canary`, `gates check` |
+| Containers start on `bridge`, then are disconnected from every network before the agent starts, and verified offline | `src/agentbench/isolation.py` |
+| Git history replaced by one snapshot commit in every arm, so removed files cannot be recovered | `src/agentbench/isolation.py` |
+| Only the arm's frozen, hash-checked context file exists in the container | `src/agentbench/isolation.py`, `src/agentbench/planners/frozen_planner.py` |
+| The cleaner sees only the skill, a fixed instruction and the repo at base revision (no issue, patch or tests) | `experiment/clean_treatments.py` |
+| Treatments are frozen and committed before any agent run | `experiment/treatments.py` |
+| Prompts differ across arms only in the context block; no sentinel phrase in any output | `gates check` |
 
-You also need Docker available locally for benchmark execution.
+Add private phrases that must never appear in output to `sentinels.local.txt` (gitignored), one per line.
 
-### 2) Choose model access: API key or local vLLM
+## Time and cost
 
-You must either export provider API keys or run local vLLM endpoints.
-
-API-key path (examples):
-
-```bash
-export OPENAI_API_KEY=...
-export ANTHROPIC_API_KEY=...
-export GEMINI_API_KEY=...
-export OPENROUTER_API_KEY=...
-```
-
-Local vLLM path (Qwen + GPT-OSS):
+Free, within the Gemini free tier. Check your real limits on the [AI Studio rate-limit page](https://aistudio.google.com/rate-limit), then:
 
 ```bash
-cd scripts
-bash local_lms/vllm_qwen.sh 0.0.0.0 4000
-bash local_lms/vllm_gpt-oss.sh 0.0.0.0 4001
+python -m experiment.budget --profile quick --rpm 10 --rpd 500
 ```
 
-Model configs for local models live in `src/configs/model_constants.py` and already point to `http://localhost:4000/v1` and `http://localhost:4001/v1`.
+| Profile | Tasks x arms | Step limit at 10 RPM | Estimate at 10 RPM |
+|---|---|---|---|
+| `quick` (default) | 4 x 3 | 25 | about 55 minutes |
+| `full` | 12 x 3 | 83 | about 6 hours, may span days on a low daily quota |
 
-## Harness Entry Scripts
+Step limits scale with RPM and are the same in every arm. Free-tier prompts may be used by Google to improve its products; only public task data and the skill text are sent.
 
-The harness has three entrypoints under `scripts/agentbench/run_harness/`:
+## Run
 
-### `generate.py`
-
-Runs planning + coding-agent generation over benchmark instances.
-
-- Loads model/planner/generator/benchmark configs from `src/configs/`
-- Creates benchmark instances (`AgentbenchBenchmark` or `SweBench`)
-- For each instance: setup Docker env, run planner (writes `AGENTS.md`/`CLAUDE.md`), run coding agent, save trajectory + patch
-- Writes predictions to `preds.json` in the computed run directory
-
-Example:
+Use a disposable Linux host with Docker (x86), such as a GitHub Codespace from this repo with **dotfiles and Settings Sync turned off**. Use a plain terminal; do not start Copilot, Claude Code, Codex or other coding assistants on the host.
 
 ```bash
-python scripts/agentbench/run_harness/generate.py \
-  --plan_type codex_planner \
-  --exec_model gpt-5.2-codex \
-  --generator codex \
-  --plan_model gpt-5.2-codex \
-  --plan_generator codex \
-  --benchmark agentbench \
-  --dataset_name eth-sri/agentbench \
-  --output_dir output/agentbench_v1_runs \
-  --workers 8 \
-  --run_id 0
+python -m venv .venv && . .venv/bin/activate && pip install -e . pytest
+export GEMINI_API_KEY=...                  # free key from aistudio.google.com, never commit it
+
+python -m experiment.gates preflight
+python -m experiment.gates plant_canary    # stays in place until the end
+
+python -m experiment.select_tasks
+python -m experiment.extract_originals --profile quick
+python -m experiment.clean_treatments --profile quick --rpm 10
+python -m experiment.treatments freeze
+git add experiment/candidates.json experiment/tasks.json treatments && git commit -m "Freeze treatments"
+
+python -m experiment.run_pilot run --name quick --profile quick --rpm 10
+python -m experiment.run_pilot evaluate --name quick
+python -m experiment.gates check quick     # any failure invalidates the results
+
+python -m experiment.gates remove_canary
+python -m experiment.report summarize quick
+python -m experiment.report export_blind quick
 ```
 
-### `evaluate.py`
+`run` resumes where it stopped. If the daily quota runs out, it stops; rerun the same command after the quota resets. Copy `results/`, `treatments/` and `output/` off the host, then delete the host.
 
-Evaluates generated patches by running benchmark test logic.
+## Results
 
-- Reads `preds.json` from the generation output
-- Dispatches to benchmark `solve(...)`
-- For SWE-Bench, calls the official evaluation runner
-- For AGENTBench, replays each instance with repo tests + instance tests
-- Writes per-instance `report.json` files
+- `results/<name>_summary.md`: paired outcomes per comparison, resolution, tokens and steps per arm.
+- `results/<name>_runs.csv`: one row per task and arm, including attempts and isolation audit.
+- `results/<name>_review/`: blinded patches and each task's original rules for constraint review. Keep `results/<name>_review_key.csv` from reviewers until scoring is done.
 
-Example:
+## Tests
 
 ```bash
-python scripts/agentbench/run_harness/evaluate.py \
-  --plan_type codex_planner \
-  --exec_model gpt-5.2-codex \
-  --generator codex \
-  --plan_model gpt-5.2-codex \
-  --plan_generator codex \
-  --benchmark agentbench \
-  --dataset_name eth-sri/agentbench \
-  --output_dir output/agentbench_v1_runs \
-  --workers 8 \
-  --run_id 0
-```
-
-### `analyze.py`
-
-Aggregates execution/evaluation artifacts into a CSV.
-
-- Loads `report.json`, trajectories (`*.traj.json`), and optional cached plans
-- Extracts metrics: resolved/pass-fail tests, cost, number of steps, tool calls, patch sizes, token stats
-- Appends one row per instance to a CSV (default `results.csv`)
-
-Example:
-
-```bash
-python scripts/agentbench/run_harness/analyze.py \
-  --plan_type codex_planner \
-  --exec_model gpt-5.2-codex \
-  --generator codex \
-  --plan_model gpt-5.2-codex \
-  --plan_generator codex \
-  --dataset_name eth-sri/agentbench \
-  --output_dir output/agentbench_v1_runs \
-  --csv experiment1_reasoning.csv \
-  --run_id 0
-```
-
-## More Documentation
-
-If you want a detailed architecture and internals guide for the harness implementation, read `src/agentbench/README.md`.
-
-If you want to build or publish new AGENTBench-style datasets (PR mining, triage, setup, statement generation, test generation, filtering), start with `src/benchmark_generator/README.md`.
-
-If you want to reproduce the paper experiments exactly, use the curated scripts in `final_scripts/` and read `final_scripts/README.md` for experiment-to-figure mapping.
-
-## Acknowledgments
-
-Some code from this repository was forked from the [mini-swe-agent repo](https://github.com/SWE-agent/mini-swe-agent/blob/main/LICENSE.md).
-We thank the authors of mini-SWE-agent and we recommend checking their work!
-
-## Citation
-
-If you find our work useful, please cite out paper.
-```
-@misc{gloaguen2026evaluatingagentsmdrepositorylevelcontext,
-      title={Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?}, 
-      author={Thibaud Gloaguen and Niels Mündler and Mark Müller and Veselin Raychev and Martin Vechev},
-      year={2026},
-      eprint={2602.11988},
-      archivePrefix={arXiv},
-      primaryClass={cs.SE},
-      url={https://arxiv.org/abs/2602.11988}, 
-}
+python -m pytest tests
 ```

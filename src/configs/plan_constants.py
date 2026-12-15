@@ -37,11 +37,23 @@ HUMAN_PLANNER = {
     "storage_dir": "output/plans",
 }
 
+# Static text hygiene experiment arms (frozen, hash-checked treatments)
+FROZEN_ORIGINAL = {
+    "planner_class": "frozen_planner",
+    "arm": "original",
+    "storage_dir": "output/plans",
+}
+
+FROZEN_CLEANED = deepcopy(FROZEN_ORIGINAL)
+FROZEN_CLEANED["arm"] = "cleaned"
+
 ALL_PLAN_CONFIGS = {
     "baseline": BASELINE_PLAN_CONFIG,
     "oracle": ORACLE_CONFIG,
     "no_plan": NO_PLAN,
     "human_planner": HUMAN_PLANNER,
+    "frozen_original": FROZEN_ORIGINAL,
+    "frozen_cleaned": FROZEN_CLEANED,
     "codex_planner": CODEX_PLAN_CONFIG,
     "claude_planner": CLAUDE_PLAN_CONFIG,
     "qwen_planner": QWEN_PLAN_CONFIG,
