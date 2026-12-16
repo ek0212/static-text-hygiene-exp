@@ -3,6 +3,8 @@
 import json
 from unittest.mock import Mock
 
+import pytest
+
 from experiment.constants import ARM_CLEANED, ARM_NONE, ARM_ORIGINAL
 from experiment.copilot_constants import (
     CONTAINER_COPILOT_HOME,
@@ -21,6 +23,7 @@ from experiment.copilot_docker import (
     parse_copilot_jsonl,
 )
 from experiment.copilot_gates import audit_copilot_telemetry, audit_cross_arm_instructions
+from experiment.copilot_judge import assert_cross_family, build_judge_prompt, parse_judge_json
 
 
 def test_build_docker_run_command_default_args_mounts_no_host_paths() -> None:
@@ -160,3 +163,64 @@ def test_capture_git_diff_excludes_agents_md_when_requested() -> None:
     assert diff == "diff --git a/app.py b/app.py\n"
     assert mock_session.execute.call_args_list[0].args == ("git add -N .",)
     assert "':!AGENTS.md'" in mock_session.execute.call_args_list[1].args[0]
+
+
+def test_build_copilot_exec_command_single_turn_omits_autopilot_flags() -> None:
+    """Single-turn judge invocations omit --autopilot and --max-autopilot-continues."""
+    cmd = build_copilot_exec_command(
+        container_id="cid123",
+        prompt="Grade patch",
+        model="claude-sonnet-5",
+        reasoning_effort="medium",
+        max_continues=1,
+        autopilot=False,
+    )
+
+    assert "--autopilot" not in cmd
+    assert "--max-autopilot-continues" not in cmd
+
+
+def test_assert_cross_family_same_family_raises_error() -> None:
+    """Cross-family guard rejects judging a Gemini solver with a Gemini judge."""
+    assert_cross_family("gemini-4-neon", "claude-sonnet-5")
+    with pytest.raises(ValueError, match="shares family"):
+        assert_cross_family("gemini-4-neon", "gemini-4-carbon")
+
+
+def test_parse_judge_json_fenced_response_computes_compliance_rate() -> None:
+    """Judge parser reads fenced JSON, validates violation quotes, and calculates compliance."""
+    reply = (
+        "```json\n"
+        '{"rules_checked": 4, "compliant": 2, "violated": 1, "not_applicable": 1, '
+        '"violations": [{"rule_quote": "Use specific types", "diff_quote": "+def f(x: list):", '
+        '"reason": "Used bare list instead of List[str]."}]}\n'
+        "```"
+    )
+
+    verdict = parse_judge_json(reply)
+
+    assert verdict["violated"] == 1
+    assert verdict["compliance_rate"] == 0.6667
+    assert verdict["violations"][0]["diff_quote"] == "+def f(x: list):"
+
+
+def test_parse_judge_json_missing_evidence_quotes_raises_error() -> None:
+    """Violations without both rule_quote and diff_quote are rejected."""
+    reply = (
+        '{"rules_checked": 1, "compliant": 0, "violated": 1, "not_applicable": 0, '
+        '"violations": [{"rule_quote": "No print", "diff_quote": "", "reason": "bad"}]}'
+    )
+
+    with pytest.raises(ValueError, match="diff_quote"):
+        parse_judge_json(reply)
+
+
+def test_build_judge_prompt_includes_rules_and_patch_without_arm_labels() -> None:
+    """Blinded judge prompt contains rules and patch text and no arm identifiers."""
+    prompt = build_judge_prompt("Always add type hints.", "+def add(a: int, b: int) -> int:")
+
+    assert "Always add type hints." in prompt
+    assert "+def add(a: int, b: int) -> int:" in prompt
+    assert ARM_ORIGINAL not in prompt
+    assert ARM_CLEANED not in prompt
+

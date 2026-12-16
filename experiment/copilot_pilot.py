@@ -45,6 +45,8 @@ from experiment.copilot_constants import (
     DEFAULT_COPILOT_MODEL,
     DEFAULT_COPILOT_PROFILE,
     DEFAULT_EVAL_TIMEOUT_SECONDS,
+    DEFAULT_JUDGE_MODEL,
+    DEFAULT_JUDGE_TIMEOUT_SECONDS,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_SOLVER_MAX_CONTINUES,
     DEFAULT_SOLVER_TIMEOUT_SECONDS,
@@ -62,6 +64,7 @@ from experiment.copilot_docker import (
     run_copilot_in_container,
 )
 from experiment.copilot_gates import audit_copilot_telemetry, verify_or_exit
+from experiment.copilot_judge import judge_blind_review
 from experiment.report import PAIRS, paired_counts
 from experiment.treatments import (
     ensure_not_frozen,
@@ -85,6 +88,8 @@ COPILOT_RUN_FIELDS = (
     "premium_requests",
     "session_duration_ms",
     "api_duration_ms",
+    "rule_violations",
+    "compliance_rate",
     "isolation",
 )
 
@@ -215,6 +220,7 @@ def build_runtime(model: str = DEFAULT_COPILOT_MODEL, reasoning_effort: str = DE
             max_continues=1,
             timeout_seconds=120,
             token=token,
+            autopilot=False,
         )
     telemetry = parse_copilot_jsonl(stdout)
     problems = audit_copilot_telemetry(telemetry, expected_model=model, arm="smoke")
@@ -589,6 +595,11 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
     """
     run_dir = OUTPUT_DIR / name
     schedule = json.loads((run_dir / SCHEDULE_FILE).read_text(encoding="utf-8"))
+    judge_by_pair: Dict[tuple, Dict[str, Any]] = {}
+    judge_path = RESULTS_DIR / f"{name}_judge.json"
+    if judge_path.exists():
+        for item in json.loads(judge_path.read_text(encoding="utf-8")):
+            judge_by_pair[(item["instance_id"], item["arm"])] = item
     rows: List[Dict[str, Any]] = []
 
     for iid in schedule["tasks"]:
@@ -604,6 +615,7 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
             summary_path = arm_dir / f"{iid}.summary.json"
             summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
             tel = summary.get("telemetry") or {}
+            judge_item = judge_by_pair.get((iid, arm)) or {}
             rows.append(
                 {
                     "instance_id": iid,
@@ -618,6 +630,8 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
                     "premium_requests": tel.get("premium_requests"),
                     "session_duration_ms": tel.get("session_duration_ms"),
                     "api_duration_ms": tel.get("api_duration_ms"),
+                    "rule_violations": judge_item.get("violated"),
+                    "compliance_rate": judge_item.get("compliance_rate"),
                     "isolation": (summary.get("isolation") or {}).get("audit"),
                 }
             )
@@ -645,8 +659,8 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
 
     lines += [
         "",
-        "| Arm | Resolved | Mean prompt tokens | Mean output tokens | Mean turns | Mean tool calls | Mean wall (s) |",
-        "|---|---|---|---|---|---|---|",
+        "| Arm | Resolved | Mean prompt tokens | Mean output tokens | Mean turns | Mean tool calls | Mean wall (s) | Mean violations | Compliance |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for arm in ARMS:
         arm_rows = [r for r in rows if r["arm"] == arm and r.get("api_calls") is not None]
@@ -657,8 +671,12 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
         mean_turns = round(sum(r["api_calls"] or 0 for r in arm_rows) / n, 1) if n else "n/a"
         mean_tools = round(sum(r["tool_calls"] or 0 for r in arm_rows) / n, 1) if n else "n/a"
         mean_wall = round(sum(r["session_duration_ms"] or 0 for r in arm_rows) / (n * 1000), 1) if n else "n/a"
+        judged = [r for r in rows if r["arm"] == arm and r.get("rule_violations") is not None]
+        comp_rows = [r for r in judged if r.get("compliance_rate") is not None]
+        mean_viol = round(sum(r["rule_violations"] for r in judged) / len(judged), 2) if judged else "n/a"
+        mean_comp = f"{round(100 * sum(r['compliance_rate'] for r in comp_rows) / len(comp_rows), 1)}%" if comp_rows else "n/a"
         lines.append(
-            f"| {arm} | {resolved_cnt}/{n} | {mean_prompt} | {mean_output} | {mean_turns} | {mean_tools} | {mean_wall} |"
+            f"| {arm} | {resolved_cnt}/{n} | {mean_prompt} | {mean_output} | {mean_turns} | {mean_tools} | {mean_wall} | {mean_viol} | {mean_comp} |"
         )
 
     lines += [
@@ -668,6 +686,34 @@ def summarize(name: str = DEFAULT_COPILOT_PROFILE) -> None:
     summary_text = "\n".join(lines) + "\n"
     (RESULTS_DIR / f"{name}_summary.md").write_text(summary_text, encoding="utf-8")
     print(summary_text)
+
+
+def judge(
+    name: str = DEFAULT_COPILOT_PROFILE,
+    judge_model: str = DEFAULT_JUDGE_MODEL,
+    solver_model: str = DEFAULT_COPILOT_MODEL,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    timeout_seconds: int = DEFAULT_JUDGE_TIMEOUT_SECONDS,
+    allow_same_family: bool = False,
+) -> None:
+    """Run blinded cross-family LLM compliance judging on exported patches.
+
+    Args:
+        name: Run name under ``results/``.
+        judge_model: Cross-family judge model identifier.
+        solver_model: Solver model identifier verified for cross-family separation.
+        reasoning_effort: Reasoning effort setting for the judge.
+        timeout_seconds: Per-patch timeout in seconds.
+        allow_same_family: Override cross-family enforcement when explicitly desired.
+    """
+    judge_blind_review(
+        name=name,
+        judge_model=judge_model,
+        solver_model=solver_model,
+        reasoning_effort=reasoning_effort,
+        timeout_seconds=timeout_seconds,
+        allow_same_family=allow_same_family,
+    )
 
 
 def export_blind(name: str = DEFAULT_COPILOT_PROFILE, seed: int = SELECTION_SEED) -> None:
@@ -714,6 +760,7 @@ if __name__ == "__main__":
             "run": run,
             "evaluate": evaluate,
             "check": check,
+            "judge": judge,
             "summarize": summarize,
             "export_blind": export_blind,
         }

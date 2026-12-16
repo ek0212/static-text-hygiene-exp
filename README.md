@@ -90,8 +90,9 @@ python -m experiment.treatments freeze
 python -m experiment.copilot_pilot run --name two-task --profile two-task --model gemini-4-neon
 python -m experiment.copilot_pilot evaluate --name two-task
 python -m experiment.copilot_pilot check --name two-task --model gemini-4-neon
-python -m experiment.copilot_pilot summarize --name two-task
 python -m experiment.copilot_pilot export_blind --name two-task
+python -m experiment.copilot_pilot judge --name two-task --judge-model claude-sonnet-5
+python -m experiment.copilot_pilot summarize --name two-task
 ```
 
 ## Tests

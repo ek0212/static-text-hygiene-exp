@@ -18,11 +18,14 @@ CONTAINER_CANARY_PATHS: Tuple[str, ...] = (
 CANONICAL_CONTEXT_FILE = f"{CONTAINER_WORKDIR}/AGENTS.md"
 
 DEFAULT_COPILOT_MODEL = "gemini-4-neon"
+DEFAULT_JUDGE_MODEL = "claude-sonnet-5"
 DEFAULT_REASONING_EFFORT = "medium"
+JUDGE_DOCKER_IMAGE = "debian:bookworm-slim"
 DEFAULT_SOLVER_MAX_CONTINUES = 20
 DEFAULT_CLEANER_MAX_CONTINUES = 12
 DEFAULT_SOLVER_TIMEOUT_SECONDS = 900
 DEFAULT_CLEANER_TIMEOUT_SECONDS = 300
+DEFAULT_JUDGE_TIMEOUT_SECONDS = 180
 DEFAULT_SETUP_TIMEOUT_SECONDS = 300
 DEFAULT_EVAL_TIMEOUT_SECONDS = 600
 
@@ -91,3 +94,30 @@ SOLVER_PROMPT_TEMPLATE = (
     "Issue description:\n"
     "{problem_description}"
 )
+
+JUDGE_PROMPT_TEMPLATE = (
+    "You are a strict, blinded code-review judge checking whether a git patch violates explicit "
+    "constraints from a repository's rules document.\n\n"
+    "Instructions:\n"
+    "1. Do not run shell commands or inspect any files; use ONLY the rules and git patch below.\n"
+    "2. Identify concrete, checkable constraints in the rules document (style rules, naming conventions, "
+    "disallowed APIs/libraries, error handling, typing, docstrings, test conventions, architectural boundaries).\n"
+    "3. Ignore generic descriptions or rules that do not apply to the changed lines.\n"
+    "4. For each concrete constraint, classify the patch as compliant, violated, or not_applicable.\n"
+    "5. Only record a violation when you can quote BOTH the exact rule snippet AND the exact offending diff line.\n"
+    "6. Reply with ONLY one valid JSON object matching this exact schema (no prose outside JSON):\n"
+    '{{\n'
+    '  "rules_checked": <integer count of concrete rules evaluated>,\n'
+    '  "compliant": <integer count of applicable rules followed>,\n'
+    '  "violated": <integer count of applicable rules violated>,\n'
+    '  "not_applicable": <integer count of rules not relevant to this diff>,\n'
+    '  "violations": [\n'
+    '    {{"rule_quote": "<exact text from rules>", "diff_quote": "<exact line from patch>", "reason": "<one sentence>"}}\n'
+    '  ]\n'
+    '}}\n\n'
+    "=== REPOSITORY RULES ===\n"
+    "{rules_text}\n\n"
+    "=== GIT PATCH ===\n"
+    "{patch_text}\n"
+)
+

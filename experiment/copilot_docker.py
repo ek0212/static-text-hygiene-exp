@@ -222,6 +222,7 @@ def build_copilot_exec_command(
     max_continues: int,
     token_env_name: str = COPILOT_TOKEN_ENV_VAR,
     excluded_tools: Sequence[str] = EXCLUDED_TOOLS,
+    autopilot: bool = True,
 ) -> List[str]:
     """Construct the ``docker exec`` command that runs headless Copilot CLI.
 
@@ -233,9 +234,10 @@ def build_copilot_exec_command(
         prompt: Prompt text for ``copilot -p``.
         model: Copilot model identifier.
         reasoning_effort: Reasoning effort setting.
-        max_continues: Maximum autopilot continuation turns.
+        max_continues: Maximum autopilot continuation turns when ``autopilot`` is True.
         token_env_name: Environment variable name holding the Copilot token.
         excluded_tools: Tool names explicitly excluded from the session.
+        autopilot: Whether to enable multi-turn ``--autopilot`` execution.
 
     Returns:
         Command argument list for ``subprocess.run``.
@@ -269,9 +271,14 @@ def build_copilot_exec_command(
         model,
         "--reasoning-effort",
         reasoning_effort,
-        "--autopilot",
-        "--max-autopilot-continues",
-        str(max_continues),
+    ]
+    if autopilot:
+        command += [
+            "--autopilot",
+            "--max-autopilot-continues",
+            str(max_continues),
+        ]
+    command += [
         "--allow-all-tools",
         "--disable-builtin-mcps",
         "--no-ask-user",
@@ -405,6 +412,7 @@ def run_copilot_in_container(
     max_continues: int,
     timeout_seconds: int,
     token: str,
+    autopilot: bool = True,
 ) -> Tuple[int, str, str]:
     """Execute headless Copilot CLI inside the container and return exit code, stdout, stderr.
 
@@ -413,9 +421,10 @@ def run_copilot_in_container(
         prompt: Prompt text.
         model: Copilot model identifier.
         reasoning_effort: Reasoning effort setting.
-        max_continues: Maximum autopilot continuation turns.
+        max_continues: Maximum autopilot continuation turns when ``autopilot`` is True.
         timeout_seconds: Wall-clock timeout in seconds.
         token: GitHub token with Copilot scope.
+        autopilot: Whether to enable multi-turn ``--autopilot`` execution.
 
     Returns:
         Tuple of ``(returncode, stdout, stderr)``.
@@ -431,6 +440,7 @@ def run_copilot_in_container(
         model=model,
         reasoning_effort=reasoning_effort,
         max_continues=max_continues,
+        autopilot=autopilot,
     )
     env = {**os.environ, COPILOT_TOKEN_ENV_VAR: token}
     try:

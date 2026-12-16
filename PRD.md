@@ -70,16 +70,17 @@ For every `(instance_id, arm)` run, `experiment.copilot_pilot summarize <name>` 
 - **Outcome:** `resolved` (pass/fail from official CTXbench test suite) and paired counts (`both_pass`, `both_fail`, `only_first`, `only_second`, `unscored`) for `cleaned vs original`, `cleaned vs none`, and `original vs none`.
 - **Token cost:** `prompt_tokens`, `cache_read_tokens`, `output_tokens`.
 - **Agent effort:** `api_calls` (model turns), `tool_calls`, `session_duration_ms`, `api_duration_ms`, `premium_requests`.
-- **Qualitative review:** `experiment.copilot_pilot export_blind <name>` writes randomized blinded patches and original rule sets to `results/<name>_review/` with the decoding key in `results/<name>_review_key.csv` (gitignored).
+- **Constraint compliance (blinded LLM judge):** `experiment.copilot_pilot judge --name <name> --judge-model claude-sonnet-5` scores each anonymized patch in `results/<name>_review/patches/` against `results/<name>_review/rules/<task>.md` using a cross-family model (default `claude-sonnet-5` judging `gemini-4-neon`). Each call runs in an isolated container with zero arm labels and emits structured JSON citing exact rule and diff quotes for every violation. Results decode against `results/<name>_review_key.csv` only after all patches are scored, writing `results/<name>_judge.json` and `results/<name>_judge.csv` and folding violation counts into `results/<name>_summary.md`. Spot-checking flagged violations by hand is recommended for formal writeups.
 
 ## 7. Execution Procedure and Risk Mitigations
 
 1. **Build runtime once:** `python -m experiment.copilot_pilot build_runtime` builds `sth-copilot-cli:latest`, populates `sth-copilot-bin`, and verifies an isolated smoke run.
 2. **Select and pre-check tasks:** `select_tasks`, `extract_originals`, and `preflight_tasks` confirm candidate task images pull cleanly and run their base checks within bounded timeouts before any model calls (preventing the 30-minute pip stall observed in Codespaces).
 3. **Clean and freeze treatments:** `python -m experiment.copilot_pilot clean --profile two-task` generates cleaned `AGENTS.md` files with the 50% line-cut cap checked, followed by `python -m experiment.treatments freeze` and a git commit before solver runs begin.
-4. **Run, evaluate, audit, and report:**
+4. **Run, evaluate, audit, judge, and report:**
    - `python -m experiment.copilot_pilot run --name two-task --profile two-task`
    - `python -m experiment.copilot_pilot evaluate --name two-task`
    - `python -m experiment.copilot_pilot check --name two-task`
-   - `python -m experiment.copilot_pilot summarize --name two-task`
    - `python -m experiment.copilot_pilot export_blind --name two-task`
+   - `python -m experiment.copilot_pilot judge --name two-task --judge-model claude-sonnet-5`
+   - `python -m experiment.copilot_pilot summarize --name two-task`
