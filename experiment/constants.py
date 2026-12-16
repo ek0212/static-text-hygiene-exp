@@ -83,6 +83,7 @@ SETUP_OVERHEAD_MIN = 12
 # Wall-clock profiles. Step limits come from your free-tier requests-per-minute (RPM) so every
 # phase fits its window; the same limit applies to every arm.
 PROFILES: Dict[str, Dict[str, int]] = {
+    "two-task": {"tasks": 2, "workers": 1, "cleaner_minutes": 4, "agent_minutes": 18},
     "quick": {"tasks": 4, "workers": 3, "cleaner_minutes": 6, "agent_minutes": 30},
     "full": {"tasks": 12, "workers": 3, "cleaner_minutes": 30, "agent_minutes": 300},
 }
