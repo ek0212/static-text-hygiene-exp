@@ -76,6 +76,24 @@ python -m experiment.report export_blind quick
 - `results/<name>_runs.csv`: one row per task and arm, including attempts and isolation audit.
 - `results/<name>_review/`: blinded patches and each task's original rules for constraint review. Keep `results/<name>_review_key.csv` from reviewers until scoring is done.
 
+## Copilot CLI + Local Docker Runner
+
+See [`PRD.md`](PRD.md) for the headless GitHub Copilot CLI (`gemini-4-neon`) + local Docker Desktop experiment specification. Zero host directories are mounted into task containers, and every run emits verified JSONL telemetry.
+
+```bash
+python -m experiment.copilot_pilot build_runtime --model gemini-4-neon
+python -m experiment.select_tasks
+python -m experiment.extract_originals --profile two-task
+python -m experiment.copilot_pilot preflight_tasks --profile two-task
+python -m experiment.copilot_pilot clean --profile two-task --model gemini-4-neon
+python -m experiment.treatments freeze
+python -m experiment.copilot_pilot run --name two-task --profile two-task --model gemini-4-neon
+python -m experiment.copilot_pilot evaluate --name two-task
+python -m experiment.copilot_pilot check --name two-task --model gemini-4-neon
+python -m experiment.copilot_pilot summarize --name two-task
+python -m experiment.copilot_pilot export_blind --name two-task
+```
+
 ## Tests
 
 ```bash
