@@ -24,6 +24,7 @@ from experiment.copilot_docker import (
 )
 from experiment.copilot_gates import audit_copilot_telemetry, audit_cross_arm_instructions
 from experiment.copilot_judge import assert_cross_family, build_judge_prompt, parse_judge_json
+from experiment.copilot_pilot import _build_setup_script, _eval_image_tag
 
 
 def test_build_docker_run_command_default_args_mounts_no_host_paths() -> None:
@@ -223,4 +224,23 @@ def test_build_judge_prompt_includes_rules_and_patch_without_arm_labels() -> Non
     assert "+def add(a: int, b: int) -> int:" in prompt
     assert ARM_ORIGINAL not in prompt
     assert ARM_CLEANED not in prompt
+
+
+def test_eval_image_tag_normalizes_instance_id_and_truncates_sha() -> None:
+    """Cached evaluation image tag is lowercase Docker-safe with a 12-char commit tag."""
+    tag = _eval_image_tag("GetZep_Graphiti-843", "1abb4b0fa316abcdef9999")
+    assert tag == "sth-eval-getzep_graphiti-843:1abb4b0fa316"
+
+
+def test_build_setup_script_with_proxy_uses_shim_and_uv() -> None:
+    """Custom PyPI index rewrites pip upgrade/install commands to uv via the metadata shim."""
+    script = _build_setup_script(
+        ["python3 -m venv .venv", "source .venv/bin/activate", "pip install --upgrade pip", "pip install -e .[dev]"],
+        pip_index_url="https://proxy.example/pypi/simple/",
+    )
+    assert "export PIP_INDEX_URL=https://proxy.example/pypi/simple/;" in script
+    assert "pip install --quiet uv" in script
+    assert "uv pip install -e .[dev]" in script
+    assert "UV_DEFAULT_INDEX=http://127.0.0.1:" in script
+
 

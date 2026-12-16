@@ -2,7 +2,9 @@
 
 import csv
 import json
+import os
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -50,6 +52,10 @@ from experiment.copilot_constants import (
     DEFAULT_REASONING_EFFORT,
     DEFAULT_SOLVER_MAX_CONTINUES,
     DEFAULT_SOLVER_TIMEOUT_SECONDS,
+    EVAL_IMAGE_PREFIX,
+    EVAL_INDEX_SHIM_PORT,
+    EVAL_INDEX_SHIM_SCRIPT,
+    EVAL_SETUP_TIMEOUT_SECONDS,
     MAX_CLEANER_CUT_RATIO,
     SOLVER_PROMPT_TEMPLATE,
 )
@@ -457,33 +463,188 @@ def run(
         )
 
 
+def _resolve_pip_index_url() -> Optional[str]:
+    """Detect a host-configured PyPI index URL (env var or pip config), if any.
+
+    Returns:
+        Configured index URL string, or None when using default PyPI.
+    """
+    env_url = os.environ.get("PIP_INDEX_URL", "").strip()
+    if env_url:
+        return env_url
+    completed = subprocess.run(
+        [sys.executable, "-m", "pip", "config", "list"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode == 0:
+        for line in completed.stdout.splitlines():
+            key, sep, raw_value = line.partition("=")
+            if sep and key.strip() == "global.index-url":
+                configured = raw_value.strip().strip("'\"")
+                if configured:
+                    return configured
+    return None
+
+
+def _join_shell_commands(
+    commands: List[str],
+    activate_venv: bool = False,
+    pip_index_url: Optional[str] = None,
+) -> str:
+    """Join sequential shell commands into one bash invocation preserving shell state.
+
+    Args:
+        commands: Sequence of shell commands (such as ``source .venv/bin/activate`` followed by ``pytest``).
+        activate_venv: Whether to source ``.venv/bin/activate`` if present before running.
+        pip_index_url: Optional PyPI index URL exported as ``PIP_INDEX_URL`` and ``UV_DEFAULT_INDEX``.
+
+    Returns:
+        Single bash script string.
+    """
+    prefix: List[str] = []
+    if pip_index_url:
+        quoted = shlex.quote(pip_index_url)
+        prefix.append(f"export PIP_INDEX_URL={quoted} UV_DEFAULT_INDEX={quoted}")
+    if activate_venv:
+        prefix.append("if [ -f .venv/bin/activate ]; then source .venv/bin/activate; fi")
+    return " && ".join(prefix + [c for c in commands if c.strip()])
+
+
+def _eval_image_tag(instance_id: str, base_sha: str) -> str:
+    """Build a valid local Docker image tag for a task's prepared evaluation snapshot.
+
+    Args:
+        instance_id: CTXbench task identifier.
+        base_sha: Task base commit SHA.
+
+    Returns:
+        Lowercase Docker image tag ``sth-eval-<slug>:<sha12>``.
+    """
+    slug = re.sub(r"[^a-z0-9._-]+", "-", instance_id.lower()).strip("-")
+    return f"{EVAL_IMAGE_PREFIX}{slug}:{base_sha[:12]}"
+
+
+def _docker_image_exists(image_tag: str) -> bool:
+    """Return True if a local Docker image tag exists."""
+    completed = subprocess.run(
+        ["docker", "image", "inspect", image_tag],
+        capture_output=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _build_setup_script(commands: List[str], pip_index_url: Optional[str]) -> str:
+    """Build the shell script that executes ``setup_commands`` inside a fresh container.
+
+    When a custom ``pip_index_url`` is configured on the host (for example an Azure
+    Artifacts PyPI proxy whose PEP 658 ``.whl.metadata`` endpoints return 404), runs
+    a localhost metadata-stripping shim and translates ``pip install`` calls to
+    ``uv pip install`` against that shim.
+
+    Args:
+        commands: Task ``setup_commands`` list from CTXbench.
+        pip_index_url: Optional host-configured PyPI index URL.
+
+    Returns:
+        Single bash script string.
+    """
+    if not pip_index_url:
+        return _join_shell_commands(commands)
+
+    translated: List[str] = []
+    for raw_cmd in commands:
+        cmd = raw_cmd.strip()
+        if not cmd:
+            continue
+        if re.match(r"^pip\s+install\s+--upgrade\s+pip\b", cmd):
+            translated.append("pip install --quiet uv")
+        elif cmd.startswith("pip install "):
+            translated.append("uv " + cmd)
+        else:
+            translated.append(cmd)
+
+    quoted_upstream = shlex.quote(pip_index_url)
+    shim_url = f"http://127.0.0.1:{EVAL_INDEX_SHIM_PORT}"
+    body = " && ".join(translated)
+    return (
+        f"export PIP_INDEX_URL={quoted_upstream}; "
+        f"UPSTREAM_INDEX={quoted_upstream} SHIM_PORT={EVAL_INDEX_SHIM_PORT} "
+        f"python3 /tmp/idx_shim.py & "
+        f"SHIM_PID=$!; trap 'kill $SHIM_PID 2>/dev/null || true' EXIT; sleep 1; "
+        f"export UV_DEFAULT_INDEX={shlex.quote(shim_url)}; "
+        f"{body}"
+    )
+
+
+def _ensure_eval_image(row: Dict[str, Any], pip_index_url: Optional[str]) -> str:
+    """Prepare and cache one clean pre-patch evaluation image per task base commit.
+
+    Args:
+        row: CTXbench dataset row.
+        pip_index_url: Optional host-configured PyPI index URL.
+
+    Returns:
+        Docker image tag ready for offline per-arm evaluation.
+
+    Raises:
+        RuntimeError: If setup or ``docker commit`` fails.
+    """
+    tag = _eval_image_tag(row["instance_id"], row["base_sha"])
+    if _docker_image_exists(tag):
+        return tag
+
+    print(f"Preparing cached eval image {tag} (one-time setup for {row['instance_id']})...")
+    with ContainerSession(row["docker_image"], mount_copilot=False) as session:
+        session.execute(
+            f"git checkout -f {shlex.quote(row['base_sha'])} && git reset --hard && git clean -fdx"
+        )
+        setup_cmds = list(row.get("setup_commands") or ())
+        if setup_cmds:
+            if pip_index_url:
+                session.write_file("/tmp/idx_shim.py", EVAL_INDEX_SHIM_SCRIPT)
+            setup_script = _build_setup_script(setup_cmds, pip_index_url)
+            res = session.execute(setup_script, timeout=EVAL_SETUP_TIMEOUT_SECONDS)
+            session.execute("rm -f /tmp/idx_shim.py")
+            if res["returncode"] != 0:
+                raise RuntimeError(
+                    f"setup failed for {row['instance_id']} (rc={res['returncode']}): {res['output'][-500:]}"
+                )
+        assert session.container_id is not None
+        committed = subprocess.run(
+            ["docker", "commit", session.container_id, tag],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if committed.returncode != 0:
+            raise RuntimeError(f"docker commit failed for {tag}: {committed.stderr.strip()}")
+    return tag
+
+
 def _evaluate_one(
     row: Dict[str, Any],
     patch: str,
-    run_setup: bool,
     run_repo_test: bool,
+    eval_image: str,
 ) -> Dict[str, Any]:
-    """Evaluate one generated patch offline inside a clean task container.
+    """Evaluate one generated patch offline inside a fresh ``--network=none`` container.
 
     Args:
         row: CTXbench dataset row.
         patch: Unified diff string generated by an arm.
-        run_setup: Whether to run ``setup_commands`` before disconnecting network.
         run_repo_test: Whether to run repository regression tests in addition to PR tests.
+        eval_image: Prepared Docker image tag to launch offline.
 
     Returns:
         Evaluation result dict with ``resolved``, ``base_passed``, ``repo_test_pass``, and error note if any.
     """
-    with ContainerSession(row["docker_image"], mount_copilot=False) as session:
-        session.execute(f"git checkout -f {shlex.quote(row['base_sha'])} && git reset --hard && git clean -fdx")
-        if run_setup:
-            for cmd in row.get("setup_commands") or ():
-                res = session.execute(cmd, timeout=DEFAULT_EVAL_TIMEOUT_SECONDS)
-                if res["returncode"] != 0:
-                    return {"resolved": False, "base_passed": False, "repo_test_pass": False, "error": f"setup failed: {cmd}"}
-
-        assert session.container_id is not None
-        _disconnect_container(session.container_id)
+    with ContainerSession(eval_image, network="none", mount_copilot=False) as session:
+        session.execute(
+            f"git checkout -f {shlex.quote(row['base_sha'])} && git reset --hard && git clean -fd -e .venv"
+        )
 
         if patch.strip():
             session.write_file("/tmp/model.patch", patch)
@@ -500,8 +661,8 @@ def _evaluate_one(
         if run_repo_test and row.get("repo_test_runner") and row.get("repo_test_commands"):
             session.write_file("/testbed/run_tests.py", row["repo_test_runner"])
             session.execute("rm -f test_results.json")
-            for cmd in row["repo_test_commands"]:
-                session.execute(cmd, timeout=DEFAULT_EVAL_TIMEOUT_SECONDS)
+            repo_script = _join_shell_commands(list(row["repo_test_commands"]), activate_venv=True)
+            session.execute(repo_script, timeout=DEFAULT_EVAL_TIMEOUT_SECONDS)
             raw_repo = session.read_file("/testbed/test_results.json")
             if raw_repo is None:
                 repo_test_pass = False
@@ -520,15 +681,15 @@ def _evaluate_one(
             session.write_file(target, content)
         session.write_file("/testbed/run_pr_tests.py", row["test_file_runner"])
         session.execute("rm -f pr_test_results.json")
-        for cmd in row.get("test_commands") or ():
-            session.execute(cmd, timeout=DEFAULT_EVAL_TIMEOUT_SECONDS)
+        pr_script = _join_shell_commands(list(row.get("test_commands") or ()), activate_venv=True)
+        pr_exec = session.execute(pr_script, timeout=DEFAULT_EVAL_TIMEOUT_SECONDS)
         raw_pr = session.read_file("/testbed/pr_test_results.json")
         if raw_pr is None:
             return {
                 "resolved": False,
                 "base_passed": False,
                 "repo_test_pass": repo_test_pass,
-                "error": "pr_test_results.json was not produced",
+                "error": f"pr_test_results.json was not produced (rc={pr_exec['returncode']}): {pr_exec['output'][-400:]}",
             }
         pr_results = json.loads(raw_pr)
         base_passed = bool(pr_results) and all(bool(v) for v in pr_results.values())
@@ -542,19 +703,25 @@ def _evaluate_one(
 
 def evaluate(
     name: str = DEFAULT_COPILOT_PROFILE,
-    run_setup: bool = False,
+    run_setup: bool = True,
     run_repo_test: bool = True,
 ) -> None:
     """Evaluate every arm's generated patches offline using CTXbench test suites.
 
     Args:
         name: Run folder under ``output/``.
-        run_setup: Whether to run task ``setup_commands`` before disconnecting network.
+        run_setup: Whether to prepare cached per-task eval images using ``setup_commands``.
         run_repo_test: Whether to run repository regression tests.
     """
     run_dir = OUTPUT_DIR / name
     schedule = json.loads((run_dir / SCHEDULE_FILE).read_text(encoding="utf-8"))
     rows = _load_dataset_map(schedule["tasks"])
+    pip_index_url = _resolve_pip_index_url()
+
+    eval_images: Dict[str, str] = {}
+    for iid in schedule["tasks"]:
+        row = rows[iid]
+        eval_images[iid] = _ensure_eval_image(row, pip_index_url) if run_setup else row["docker_image"]
 
     for arm in ARMS:
         arm_dir = run_dir / arm
@@ -569,11 +736,15 @@ def evaluate(
             result = _evaluate_one(
                 row=rows[iid],
                 patch=pred.get("model_patch", ""),
-                run_setup=run_setup,
                 run_repo_test=run_repo_test,
+                eval_image=eval_images[iid],
             )
             report[iid] = result
-            print(f"  Verdict {iid} ({arm}): resolved={result['resolved']}")
+            err_note = f" error={result['error'][:120]}" if result.get("error") else ""
+            print(
+                f"  Verdict {iid} ({arm}): resolved={result['resolved']} "
+                f"(pr={result['base_passed']}, repo={result['repo_test_pass']}){err_note}"
+            )
         (arm_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 

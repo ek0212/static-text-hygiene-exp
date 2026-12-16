@@ -121,3 +121,50 @@ JUDGE_PROMPT_TEMPLATE = (
     "{patch_text}\n"
 )
 
+EVAL_IMAGE_PREFIX = "sth-eval-"
+EVAL_SETUP_TIMEOUT_SECONDS = 900
+EVAL_INDEX_SHIM_PORT = 18765
+EVAL_INDEX_SHIM_SCRIPT = """import http.server
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+UPSTREAM = os.environ["UPSTREAM_INDEX"].rstrip("/")
+ATTR_RE = re.compile(rb'\\s+data-(?:core|dist-info)-metadata(?:="[^"]*")?')
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = UPSTREAM + self.path
+        try:
+            req = urllib.request.Request(url, headers={"Accept": self.headers.get("Accept", "*/*")})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                content_type = resp.headers.get("Content-Type", "text/html")
+                if "json" in content_type:
+                    payload = json.loads(body)
+                    for item in payload.get("files", []):
+                        item.pop("core-metadata", None)
+                        item.pop("data-dist-info-metadata", None)
+                    body = json.dumps(payload).encode("utf-8")
+                elif b"<a " in body:
+                    body = ATTR_RE.sub(b"", body)
+                self.send_response(resp.status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        except urllib.error.HTTPError as exc:
+            self.send_response(exc.code)
+            self.end_headers()
+
+    def log_message(self, *args):
+        return
+
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["SHIM_PORT"])), _Handler).serve_forever()
+"""
+
+
