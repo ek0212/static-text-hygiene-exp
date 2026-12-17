@@ -5,6 +5,7 @@ import json
 import re
 import shlex
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -233,6 +234,7 @@ def judge_blind_review(
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     timeout_seconds: int = DEFAULT_JUDGE_TIMEOUT_SECONDS,
     allow_same_family: bool = False,
+    workers: int = 1,
 ) -> List[Dict[str, Any]]:
     """Score every blinded patch in ``results/<name>_review/`` then decode with the review key.
 
@@ -243,6 +245,7 @@ def judge_blind_review(
         reasoning_effort: Reasoning effort setting for the judge.
         timeout_seconds: Per-patch timeout in seconds.
         allow_same_family: Override cross-family model check when explicitly desired.
+        workers: Number of concurrent blinded judge containers.
 
     Returns:
         Decoded list of per-``(instance_id, arm)`` judge result dictionaries.
@@ -264,21 +267,22 @@ def judge_blind_review(
     # Phase 1: score strictly blinded files without reading _review_key.csv.
     blinded_results: Dict[str, Dict[str, Any]] = {}
     patch_files = sorted(patches_dir.glob("*.patch"))
-    for idx, patch_path in enumerate(patch_files, start=1):
+    total = len(patch_files)
+
+    def _score_one(idx: int, patch_path: Path) -> Tuple[str, Dict[str, Any]]:
         stem = patch_path.stem
         if "__" not in stem:
-            sys.exit(f"Unexpected blinded patch filename: {patch_path.name}")
+            raise ValueError(f"Unexpected blinded patch filename: {patch_path.name}")
         instance_id, code = stem.rsplit("__", 1)
         cached_path = raw_out_dir / f"{stem}.json"
         if cached_path.exists():
-            blinded_results[code] = json.loads(cached_path.read_text(encoding="utf-8"))
-            print(f"[{idx}/{len(patch_files)}] Reusing blinded judgment for {stem}")
-            continue
+            print(f"[{idx}/{total}] Reusing blinded judgment for {stem}", flush=True)
+            return code, json.loads(cached_path.read_text(encoding="utf-8"))
 
         rules_path = rules_dir / f"{instance_id}.md"
         rules_text = rules_path.read_text(encoding="utf-8") if rules_path.exists() else ""
         patch_text = patch_path.read_text(encoding="utf-8")
-        print(f"[{idx}/{len(patch_files)}] Judging blinded patch {stem} with {judge_model}...")
+        print(f"[{idx}/{total}] Judging blinded patch {stem} with {judge_model}...", flush=True)
         verdict = _judge_one_patch(
             rules_text=rules_text,
             patch_text=patch_text,
@@ -290,11 +294,24 @@ def judge_blind_review(
         verdict["code"] = code
         verdict["instance_id"] = instance_id
         cached_path.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-        blinded_results[code] = verdict
         print(
-            f"  Scored {stem}: violated={verdict['violated']}, compliant={verdict['compliant']}, "
-            f"compliance_rate={verdict['compliance_rate']}"
+            f"  Scored [{idx}/{total}] {stem}: violated={verdict['violated']}, "
+            f"compliant={verdict['compliant']}, compliance_rate={verdict['compliance_rate']}",
+            flush=True,
         )
+        return code, verdict
+
+    max_workers = max(1, int(workers))
+    if max_workers == 1:
+        for idx, patch_path in enumerate(patch_files, start=1):
+            code, verdict = _score_one(idx, patch_path)
+            blinded_results[code] = verdict
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_score_one, idx, patch_path) for idx, patch_path in enumerate(patch_files, start=1)]
+            for fut in as_completed(futures):
+                code, verdict = fut.result()
+                blinded_results[code] = verdict
 
     # Phase 2: decode against _review_key.csv only after all blinded scores exist.
     decoded: List[Dict[str, Any]] = []

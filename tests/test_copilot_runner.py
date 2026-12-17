@@ -276,5 +276,21 @@ def test_build_copilot_exec_command_prompt_file_keeps_windows_argv_short() -> No
     assert "/tmp/sth-prompt.txt" in " ".join(cmd)
 
 
+def test_update_preds_concurrent_writes_preserve_all_tasks(tmp_path: Path) -> None:
+    """Concurrent _update_preds calls under _FILE_LOCK keep every task entry intact."""
+    from concurrent.futures import ThreadPoolExecutor
+    from experiment.copilot_pilot import _update_preds
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_update_preds, tmp_path, f"task-{i}", "gemini-4-neon", f"diff-{i}") for i in range(12)]
+        for fut in futures:
+            fut.result()
+
+    saved = json.loads((tmp_path / "preds.json").read_text(encoding="utf-8"))
+    assert len(saved) == 12
+    assert all(saved[f"task-{i}"]["model_patch"] == f"diff-{i}" for i in range(12))
+
+
+
 
 

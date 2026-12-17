@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -81,6 +83,7 @@ from experiment.treatments import (
 )
 
 DOCKERFILE_COPILOT_CLI = REPO_ROOT / "docker" / "Dockerfile.copilot-cli"
+_FILE_LOCK = threading.Lock()
 COPILOT_RUN_FIELDS = (
     "instance_id",
     "arm",
@@ -154,8 +157,9 @@ def _append_attempt(run_dir: Path, entry: Dict[str, Any]) -> None:
         run_dir: Run folder.
         entry: Attempt metadata dictionary.
     """
-    with open(run_dir / ATTEMPT_LOG_FILE, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry) + "\n")
+    with _FILE_LOCK:
+        with open(run_dir / ATTEMPT_LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
 
 
 def _update_preds(arm_dir: Path, instance_id: str, model: str, patch: str) -> None:
@@ -167,14 +171,15 @@ def _update_preds(arm_dir: Path, instance_id: str, model: str, patch: str) -> No
         model: Model identifier.
         patch: Unified diff string.
     """
-    preds_path = arm_dir / "preds.json"
-    preds: Dict[str, Any] = json.loads(preds_path.read_text(encoding="utf-8")) if preds_path.exists() else {}
-    preds[instance_id] = {
-        "instance_id": instance_id,
-        "model_name_or_path": f"copilot-cli/{model}",
-        "model_patch": patch,
-    }
-    preds_path.write_text(json.dumps(preds, indent=2, sort_keys=True), encoding="utf-8")
+    with _FILE_LOCK:
+        preds_path = arm_dir / "preds.json"
+        preds: Dict[str, Any] = json.loads(preds_path.read_text(encoding="utf-8")) if preds_path.exists() else {}
+        preds[instance_id] = {
+            "instance_id": instance_id,
+            "model_name_or_path": f"copilot-cli/{model}",
+            "model_patch": patch,
+        }
+        preds_path.write_text(json.dumps(preds, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def _disconnect_container(container_id: str) -> None:
@@ -313,6 +318,7 @@ def clean(
     timeout_seconds: int = DEFAULT_CLEANER_TIMEOUT_SECONDS,
     run_setup: bool = False,
     tasks: Optional[Any] = None,
+    workers: int = 1,
 ) -> None:
     """Run the isolated Copilot CLI cleaner for every selected task and update treatments.
 
@@ -324,6 +330,7 @@ def clean(
         timeout_seconds: Per-task wall-clock timeout in seconds.
         run_setup: Whether to run task setup commands before cleaning (default False).
         tasks: Optional explicit list or comma-separated string of task IDs.
+        workers: Number of concurrent isolated cleaner containers.
     """
     token = resolve_copilot_token()
     manifest = load_manifest()
@@ -334,10 +341,14 @@ def clean(
     prompt = CLEANER_PROMPT_TEMPLATE.format(skill_text=skill_text)
     CLEANER_LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+    pending: List[str] = []
     for iid in task_ids:
         if iid in (manifest.get("arms") or {}).get(ARM_CLEANED, {}):
             print(f"Skipping {iid}: cleaned treatment already recorded")
-            continue
+        else:
+            pending.append(iid)
+
+    def _clean_one(iid: str) -> None:
         original_path = TREATMENTS_DIR / ARM_ORIGINAL / f"{iid}.md"
         original_text = original_path.read_text(encoding="utf-8")
         row = rows[iid]
@@ -365,29 +376,40 @@ def clean(
         if rc != 0 or cleaned_text is None:
             problems.append(f"cleaner exited with rc={rc}, stderr={stderr[:300]}")
         if problems:
-            sys.exit(f"Cleaner failed for {iid}:\n  " + "\n  ".join(problems))
+            raise RuntimeError(f"Cleaner failed for {iid}:\n  " + "\n  ".join(problems))
 
         orig_lines = max(len(original_text.splitlines()), 1)
         cleaned_lines = len((cleaned_text or "").splitlines())
         cut_ratio = (orig_lines - cleaned_lines) / orig_lines
         if cut_ratio > MAX_CLEANER_CUT_RATIO:
-            sys.exit(
+            raise RuntimeError(
                 f"Cleaner exceeded 50% line-cut cap on {iid}: {orig_lines} -> {cleaned_lines} lines ({cut_ratio:.1%})"
             )
 
-        digest = record_treatment(manifest, ARM_CLEANED, iid, cleaned_text or "")
-        manifest.setdefault("cleanup", {})[iid] = {
-            "model": model,
-            "original_lines": orig_lines,
-            "cleaned_lines": cleaned_lines,
-            "cut_ratio": round(cut_ratio, 4),
-            "cleaned_sha256": digest,
-            "isolation": isolation,
-            "api_calls": telemetry["api_calls"],
-            "prompt_tokens": telemetry["prompt_tokens"],
-        }
-        save_manifest(manifest)
-        print(f"Cleaned {iid}: {orig_lines} -> {cleaned_lines} lines ({cut_ratio:.1%} cut)")
+        with _FILE_LOCK:
+            digest = record_treatment(manifest, ARM_CLEANED, iid, cleaned_text or "")
+            manifest.setdefault("cleanup", {})[iid] = {
+                "model": model,
+                "original_lines": orig_lines,
+                "cleaned_lines": cleaned_lines,
+                "cut_ratio": round(cut_ratio, 4),
+                "cleaned_sha256": digest,
+                "isolation": isolation,
+                "api_calls": telemetry["api_calls"],
+                "prompt_tokens": telemetry["prompt_tokens"],
+            }
+            save_manifest(manifest)
+        print(f"Cleaned {iid}: {orig_lines} -> {cleaned_lines} lines ({cut_ratio:.1%} cut)", flush=True)
+
+    max_workers = max(1, int(workers))
+    if max_workers == 1:
+        for iid in pending:
+            _clean_one(iid)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_clean_one, iid): iid for iid in pending}
+            for fut in as_completed(futures):
+                fut.result()
 
 
 def run(
@@ -400,6 +422,7 @@ def run(
     run_setup: bool = False,
     seed: int = SELECTION_SEED,
     tasks: Optional[Any] = None,
+    workers: int = 1,
 ) -> None:
     """Run all scheduled ``(task, arm)`` jobs with isolated Copilot CLI containers.
 
@@ -413,6 +436,7 @@ def run(
         run_setup: Whether to run task setup commands before solving.
         seed: Random seed for job order.
         tasks: Optional explicit list or comma-separated string of task IDs.
+        workers: Number of concurrent isolated solver containers.
     """
     token = resolve_copilot_token()
     manifest = load_manifest()
@@ -423,8 +447,9 @@ def run(
     rows = _load_dataset_map(task_ids)
     run_dir = OUTPUT_DIR / name
     jobs = _load_or_create_schedule(run_dir, task_ids, seed)
+    total = len(jobs)
 
-    for idx, job in enumerate(jobs, start=1):
+    def _run_one(idx: int, job: Dict[str, str]) -> None:
         iid = job["instance_id"]
         arm = job["arm"]
         arm_dir = run_dir / arm
@@ -433,8 +458,8 @@ def run(
         if summary_path.exists():
             existing = json.loads(summary_path.read_text(encoding="utf-8"))
             if existing.get("completed"):
-                print(f"[{idx}/{len(jobs)}] Skipping completed {iid} ({arm})")
-                continue
+                print(f"[{idx}/{total}] Skipping completed {iid} ({arm})", flush=True)
+                return
 
         context_text: Optional[str] = None
         if arm != ARM_NONE:
@@ -443,7 +468,7 @@ def run(
         row = rows[iid]
         prompt = SOLVER_PROMPT_TEMPLATE.format(problem_description=row["problem_description"])
         started = datetime.now(timezone.utc).isoformat()
-        print(f"[{idx}/{len(jobs)}] Running {iid} ({arm}) with {model}...")
+        print(f"[{idx}/{total}] Running {iid} ({arm}) with {model}...", flush=True)
 
         with ContainerSession(row["docker_image"]) as session:
             isolation = prepare_isolated_workspace(
@@ -496,10 +521,21 @@ def run(
             },
         )
         print(
-            f"  Done {iid} ({arm}): rc={rc}, calls={telemetry['api_calls']}, "
+            f"  Done [{idx}/{total}] {iid} ({arm}): rc={rc}, calls={telemetry['api_calls']}, "
             f"tools={telemetry['tool_calls']}, prompt_tokens={telemetry['prompt_tokens']}, "
-            f"patch_bytes={len(patch.encode('utf-8'))}"
+            f"patch_bytes={len(patch.encode('utf-8'))}",
+            flush=True,
         )
+
+    max_workers = max(1, int(workers))
+    if max_workers == 1:
+        for idx, job in enumerate(jobs, start=1):
+            _run_one(idx, job)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_run_one, idx, job) for idx, job in enumerate(jobs, start=1)]
+            for fut in as_completed(futures):
+                fut.result()
 
 
 def _resolve_pip_index_url() -> Optional[str]:
@@ -754,6 +790,7 @@ def evaluate(
     name: str = DEFAULT_COPILOT_PROFILE,
     run_setup: bool = True,
     run_repo_test: bool = False,
+    workers: int = 1,
 ) -> None:
     """Evaluate every arm's generated patches offline using CTXbench test suites.
 
@@ -761,16 +798,28 @@ def evaluate(
         name: Run folder under ``output/``.
         run_setup: Whether to prepare cached per-task eval images using ``setup_commands``.
         run_repo_test: Whether to run full repository regression tests in addition to PR tests (default False).
+        workers: Number of concurrent offline evaluation containers.
     """
     run_dir = OUTPUT_DIR / name
     schedule = json.loads((run_dir / SCHEDULE_FILE).read_text(encoding="utf-8"))
     rows = _load_dataset_map(schedule["tasks"])
     pip_index_url = _resolve_pip_index_url()
+    max_workers = max(1, int(workers))
 
     eval_images: Dict[str, str] = {}
-    for iid in schedule["tasks"]:
-        row = rows[iid]
-        eval_images[iid] = _ensure_eval_image(row, pip_index_url) if run_setup else row["docker_image"]
+    if run_setup:
+        if max_workers == 1:
+            for iid in schedule["tasks"]:
+                eval_images[iid] = _ensure_eval_image(rows[iid], pip_index_url)
+        else:
+            with ThreadPoolExecutor(max_workers=min(max_workers, 3)) as pool:
+                futures = {pool.submit(_ensure_eval_image, rows[iid], pip_index_url): iid for iid in schedule["tasks"]}
+                for fut in as_completed(futures):
+                    iid = futures[fut]
+                    eval_images[iid] = fut.result()
+    else:
+        for iid in schedule["tasks"]:
+            eval_images[iid] = rows[iid]["docker_image"]
 
     for arm in ARMS:
         arm_dir = run_dir / arm
@@ -780,20 +829,33 @@ def evaluate(
             continue
         preds = json.loads(preds_path.read_text(encoding="utf-8"))
         report: Dict[str, Any] = {}
-        for iid, pred in preds.items():
-            print(f"Evaluating {iid} ({arm}) offline...")
+
+        def _eval_pair(iid: str, pred: Dict[str, Any]) -> Any:
+            print(f"Evaluating {iid} ({arm}) offline...", flush=True)
             result = _evaluate_one(
                 row=rows[iid],
                 patch=pred.get("model_patch", ""),
                 run_repo_test=run_repo_test,
                 eval_image=eval_images[iid],
             )
-            report[iid] = result
             err_note = f" error={result['error'][:120]}" if result.get("error") else ""
             print(
                 f"  Verdict {iid} ({arm}): resolved={result['resolved']} "
-                f"(pr={result['base_passed']}, repo={result['repo_test_pass']}){err_note}"
+                f"(pr={result['base_passed']}, repo={result['repo_test_pass']}){err_note}",
+                flush=True,
             )
+            return iid, result
+
+        if max_workers == 1:
+            for iid, pred in preds.items():
+                key, res = _eval_pair(iid, pred)
+                report[key] = res
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_eval_pair, iid, pred) for iid, pred in preds.items()]
+                for fut in as_completed(futures):
+                    key, res = fut.result()
+                    report[key] = res
         (arm_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
@@ -915,6 +977,7 @@ def judge(
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     timeout_seconds: int = DEFAULT_JUDGE_TIMEOUT_SECONDS,
     allow_same_family: bool = False,
+    workers: int = 1,
 ) -> None:
     """Run blinded cross-family LLM compliance judging on exported patches.
 
@@ -925,6 +988,7 @@ def judge(
         reasoning_effort: Reasoning effort setting for the judge.
         timeout_seconds: Per-patch timeout in seconds.
         allow_same_family: Override cross-family enforcement when explicitly desired.
+        workers: Number of concurrent blinded judge containers.
     """
     judge_blind_review(
         name=name,
@@ -933,6 +997,7 @@ def judge(
         reasoning_effort=reasoning_effort,
         timeout_seconds=timeout_seconds,
         allow_same_family=allow_same_family,
+        workers=workers,
     )
 
 
@@ -981,6 +1046,7 @@ def run_all(
     timeout_seconds: int = DEFAULT_SOLVER_TIMEOUT_SECONDS,
     run_repo_test: bool = False,
     seed: int = SELECTION_SEED,
+    workers: int = 1,
 ) -> None:
     """Run the full experiment end to end in one command: extract, clean, freeze, run, check, evaluate, judge, summarize.
 
@@ -997,6 +1063,7 @@ def run_all(
         timeout_seconds: Per-solver-job wall-clock timeout in seconds.
         run_repo_test: Whether to run full repository regression tests (default False, PR tests only).
         seed: Random seed for job order and blinded review codes.
+        workers: Number of concurrent isolated containers across stages.
     """
     task_ids = _parse_task_ids(tasks, DEFAULT_COPILOT_PROFILE)
     rows = _load_dataset_map(task_ids)
@@ -1008,16 +1075,17 @@ def run_all(
         manifest["frozen"] = False
         save_manifest(manifest)
         for iid in missing_orig:
-            print(f"Extracting original context file for {iid}...")
+            print(f"Extracting original context file for {iid}...", flush=True)
             text = _extract_original_from_container(rows[iid])
             record_treatment(manifest, ARM_ORIGINAL, iid, text)
             save_manifest(manifest)
-            print(f"  Recorded {iid} original ({len(text.splitlines())} lines)")
+            print(f"  Recorded {iid} original ({len(text.splitlines())} lines)", flush=True)
         if missing_clean:
             clean(
                 model=model,
                 reasoning_effort=reasoning_effort,
                 tasks=missing_clean,
+                workers=workers,
             )
         manifest = load_manifest()
         manifest.update(
@@ -1038,15 +1106,17 @@ def run_all(
         timeout_seconds=timeout_seconds,
         seed=seed,
         tasks=task_ids,
+        workers=workers,
     )
     check(name=name, model=model)
-    evaluate(name=name, run_setup=True, run_repo_test=run_repo_test)
+    evaluate(name=name, run_setup=True, run_repo_test=run_repo_test, workers=workers)
     export_blind(name=name, seed=seed)
     judge(
         name=name,
         judge_model=judge_model,
         solver_model=model,
         reasoning_effort=reasoning_effort,
+        workers=workers,
     )
     summarize(name=name)
 
