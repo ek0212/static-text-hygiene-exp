@@ -234,11 +234,13 @@ def build_copilot_exec_command(
     token_env_name: str = COPILOT_TOKEN_ENV_VAR,
     excluded_tools: Sequence[str] = EXCLUDED_TOOLS,
     autopilot: bool = True,
+    prompt_file: Optional[str] = None,
 ) -> List[str]:
     """Construct the ``docker exec`` command that runs headless Copilot CLI.
 
     The auth token is forwarded via ``-e <NAME>`` without embedding its value in
-    command-line arguments.
+    command-line arguments. When ``prompt_file`` is supplied, the prompt is read
+    inside Linux from that file to avoid Windows ``CreateProcess`` argv limits.
 
     Args:
         container_id: Target Docker container id.
@@ -249,6 +251,7 @@ def build_copilot_exec_command(
         token_env_name: Environment variable name holding the Copilot token.
         excluded_tools: Tool names explicitly excluded from the session.
         autopilot: Whether to enable multi-turn ``--autopilot`` execution.
+        prompt_file: Optional container file path containing the prompt text.
 
     Returns:
         Command argument list for ``subprocess.run``.
@@ -275,21 +278,20 @@ def build_copilot_exec_command(
         "-e",
         token_env_name,
         container_id,
-        COPILOT_BIN_PATH,
-        "-p",
-        prompt,
+    ]
+    copilot_args: List[str] = [
         "--model",
         model,
         "--reasoning-effort",
         reasoning_effort,
     ]
     if autopilot:
-        command += [
+        copilot_args += [
             "--autopilot",
             "--max-autopilot-continues",
             str(max_continues),
         ]
-    command += [
+    copilot_args += [
         "--allow-all-tools",
         "--disable-builtin-mcps",
         "--no-ask-user",
@@ -297,7 +299,18 @@ def build_copilot_exec_command(
         "json",
     ]
     if excluded_tools:
-        command += ["--excluded-tools", *excluded_tools]
+        copilot_args += ["--excluded-tools", *excluded_tools]
+
+    if prompt_file:
+        command += [
+            "bash",
+            "-c",
+            f'exec {shlex.quote(COPILOT_BIN_PATH)} -p "$(cat {shlex.quote(prompt_file)})" "$@"',
+            "--",
+            *copilot_args,
+        ]
+    else:
+        command += [COPILOT_BIN_PATH, "-p", prompt, *copilot_args]
     return command
 
 
@@ -375,6 +388,13 @@ def prepare_isolated_workspace(
 
     quoted_scrub = " ".join(shlex.quote(path) for path in CONTAINER_SCRUB_PATHS)
     session.execute(f"rm -rf {quoted_scrub}")
+    nested = [
+        p.strip()
+        for p in session.execute(instruction_find_command(["/testbed"]))["output"].splitlines()
+        if p.strip()
+    ]
+    if nested:
+        session.execute("rm -rf " + " ".join(shlex.quote(p) for p in nested))
 
     expected_sha: Optional[str] = None
     if context_text is not None:
@@ -445,6 +465,8 @@ def run_copilot_in_container(
     """
     if not session.container_id:
         raise RuntimeError("Container is not running")
+    prompt_file = "/tmp/sth-prompt.txt"
+    session.write_file(prompt_file, prompt)
     command = build_copilot_exec_command(
         container_id=session.container_id,
         prompt=prompt,
@@ -452,6 +474,7 @@ def run_copilot_in_container(
         reasoning_effort=reasoning_effort,
         max_continues=max_continues,
         autopilot=autopilot,
+        prompt_file=prompt_file,
     )
     env = {**os.environ, COPILOT_TOKEN_ENV_VAR: token}
     try:

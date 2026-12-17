@@ -24,7 +24,7 @@ from experiment.copilot_docker import (
 )
 from experiment.copilot_gates import audit_copilot_telemetry, audit_cross_arm_instructions
 from experiment.copilot_judge import assert_cross_family, build_judge_prompt, parse_judge_json
-from experiment.copilot_pilot import _build_setup_script, _eval_image_tag
+from experiment.copilot_pilot import _build_setup_script, _eval_image_tag, _join_shell_commands
 
 
 def test_build_docker_run_command_default_args_mounts_no_host_paths() -> None:
@@ -242,5 +242,39 @@ def test_build_setup_script_with_proxy_uses_shim_and_uv() -> None:
     assert "pip install --quiet uv" in script
     assert "uv pip install -e .[dev]" in script
     assert "UV_DEFAULT_INDEX=http://127.0.0.1:" in script
+
+
+def test_build_setup_script_uv_sync_exports_frozen_lock_via_shim() -> None:
+    """Custom PyPI index rewrites uv sync to uv export --frozen + uv pip install."""
+    script = _build_setup_script(["uv sync"], pip_index_url="https://proxy.example/pypi/simple/")
+    assert 'export PATH="/root/.local/bin:$PATH"' in script
+    assert "uv export --frozen --no-hashes --no-emit-project --all-groups -o /tmp/req.txt" in script
+    assert "uv pip install --python .venv/bin/python --no-deps -e ." in script
+
+
+def test_join_shell_commands_activate_venv_exports_uv_offline_flags() -> None:
+    """Offline evaluation shell script exports PATH and UV_OFFLINE/UV_NO_SYNC."""
+    script = _join_shell_commands(["uv run python run_pr_tests.py"], activate_venv=True)
+    assert 'export PATH="/root/.local/bin:$PATH"' in script
+    assert "unset UV_PROJECT_ENVIRONMENT" in script
+    assert "export UV_OFFLINE=1 UV_NO_SYNC=1" in script
+
+
+def test_build_copilot_exec_command_prompt_file_keeps_windows_argv_short() -> None:
+    """Passing prompt_file reads the prompt inside Linux instead of embedding huge text in argv."""
+    huge_prompt = "x" * 50000
+    cmd = build_copilot_exec_command(
+        container_id="cid123",
+        prompt=huge_prompt,
+        model="claude-sonnet-5",
+        reasoning_effort="medium",
+        max_continues=1,
+        autopilot=False,
+        prompt_file="/tmp/sth-prompt.txt",
+    )
+    assert huge_prompt not in " ".join(cmd)
+    assert "/tmp/sth-prompt.txt" in " ".join(cmd)
+
+
 
 

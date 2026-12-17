@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 import fire
 from datasets import load_dataset
 
-from agentbench.isolation import ISOLATED_DOCKER_NETWORK, NETWORK_PROBE_COMMAND
+from agentbench.isolation import ISOLATED_DOCKER_NETWORK, NETWORK_PROBE_COMMAND, sha256_text
 from experiment.constants import (
     ARM_CLEANED,
     ARM_NONE,
@@ -266,6 +266,45 @@ def preflight_tasks(profile: str = DEFAULT_COPILOT_PROFILE) -> None:
             print(f"OK {iid}: image={row['docker_image']}, copilot={ver['output'].strip().splitlines()[0]}")
 
 
+def _parse_task_ids(tasks: Optional[Any], profile: str) -> List[str]:
+    """Resolve an explicit task list or fall back to ``load_tasks()`` for ``profile``.
+
+    Args:
+        tasks: Optional list/tuple of task IDs or comma-separated string.
+        profile: Profile name in ``COPILOT_PROFILES`` used when ``tasks`` is None.
+
+    Returns:
+        Ordered list of CTXbench instance IDs.
+    """
+    if tasks is None:
+        limit = COPILOT_PROFILES[profile]["tasks"]
+        return [t["instance_id"] for t in load_tasks()[:limit]]
+    if isinstance(tasks, str):
+        return [item.strip() for item in tasks.split(",") if item.strip()]
+    return [str(item).strip() for item in tasks if str(item).strip()]
+
+
+def _extract_original_from_container(row: Dict[str, Any]) -> str:
+    """Read a task's original developer context file (AGENTS.md or CLAUDE.md) at ``base_sha``.
+
+    Args:
+        row: CTXbench dataset row.
+
+    Returns:
+        Raw context file text.
+
+    Raises:
+        RuntimeError: If neither AGENTS.md nor CLAUDE.md exists at ``base_sha``.
+    """
+    with ContainerSession(row["docker_image"], network="none", mount_copilot=False) as session:
+        session.execute(f"git checkout -f {shlex.quote(row['base_sha'])} && git reset --hard")
+        for filename in ("AGENTS.md", "CLAUDE.md"):
+            content = session.read_file(f"/testbed/{filename}")
+            if content and content.strip():
+                return content
+    raise RuntimeError(f"No AGENTS.md or CLAUDE.md found at base_sha for {row['instance_id']}")
+
+
 def clean(
     profile: str = DEFAULT_COPILOT_PROFILE,
     model: str = DEFAULT_COPILOT_MODEL,
@@ -273,6 +312,7 @@ def clean(
     max_continues: int = DEFAULT_CLEANER_MAX_CONTINUES,
     timeout_seconds: int = DEFAULT_CLEANER_TIMEOUT_SECONDS,
     run_setup: bool = False,
+    tasks: Optional[Any] = None,
 ) -> None:
     """Run the isolated Copilot CLI cleaner for every selected task and update treatments.
 
@@ -283,19 +323,18 @@ def clean(
         max_continues: Max autopilot continuation turns for cleaning.
         timeout_seconds: Per-task wall-clock timeout in seconds.
         run_setup: Whether to run task setup commands before cleaning (default False).
+        tasks: Optional explicit list or comma-separated string of task IDs.
     """
     token = resolve_copilot_token()
     manifest = load_manifest()
     ensure_not_frozen(manifest)
-    limit = COPILOT_PROFILES[profile]["tasks"]
-    tasks = load_tasks()[:limit]
-    rows = _load_dataset_map([t["instance_id"] for t in tasks])
+    task_ids = _parse_task_ids(tasks, profile)
+    rows = _load_dataset_map(task_ids)
     skill_text = SKILL_FILE.read_text(encoding="utf-8")
     prompt = CLEANER_PROMPT_TEMPLATE.format(skill_text=skill_text)
     CLEANER_LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    for task in tasks:
-        iid = task["instance_id"]
+    for iid in task_ids:
         if iid in (manifest.get("arms") or {}).get(ARM_CLEANED, {}):
             print(f"Skipping {iid}: cleaned treatment already recorded")
             continue
@@ -360,6 +399,7 @@ def run(
     timeout_seconds: int = DEFAULT_SOLVER_TIMEOUT_SECONDS,
     run_setup: bool = False,
     seed: int = SELECTION_SEED,
+    tasks: Optional[Any] = None,
 ) -> None:
     """Run all scheduled ``(task, arm)`` jobs with isolated Copilot CLI containers.
 
@@ -372,15 +412,14 @@ def run(
         timeout_seconds: Per-job wall-clock timeout in seconds.
         run_setup: Whether to run task setup commands before solving.
         seed: Random seed for job order.
+        tasks: Optional explicit list or comma-separated string of task IDs.
     """
     token = resolve_copilot_token()
     manifest = load_manifest()
     if not manifest.get("frozen"):
         sys.exit("Treatments must be frozen (`python -m experiment.treatments freeze`) before running solvers.")
 
-    limit = COPILOT_PROFILES[profile]["tasks"]
-    tasks = load_tasks()[:limit]
-    task_ids = [t["instance_id"] for t in tasks]
+    task_ids = _parse_task_ids(tasks, profile)
     rows = _load_dataset_map(task_ids)
     run_dir = OUTPUT_DIR / name
     jobs = _load_or_create_schedule(run_dir, task_ids, seed)
@@ -503,11 +542,13 @@ def _join_shell_commands(
     Returns:
         Single bash script string.
     """
-    prefix: List[str] = []
+    prefix: List[str] = ['export PATH="/root/.local/bin:$PATH"']
     if pip_index_url:
         quoted = shlex.quote(pip_index_url)
         prefix.append(f"export PIP_INDEX_URL={quoted} UV_DEFAULT_INDEX={quoted}")
     if activate_venv:
+        prefix.append("unset UV_PROJECT_ENVIRONMENT")
+        prefix.append("export UV_OFFLINE=1 UV_NO_SYNC=1")
         prefix.append("if [ -f .venv/bin/activate ]; then source .venv/bin/activate; fi")
     return " && ".join(prefix + [c for c in commands if c.strip()])
 
@@ -563,6 +604,13 @@ def _build_setup_script(commands: List[str], pip_index_url: Optional[str]) -> st
             translated.append("pip install --quiet uv")
         elif cmd.startswith("pip install "):
             translated.append("uv " + cmd)
+        elif re.match(r"^uv\s+sync\b", cmd):
+            extra_flags = cmd[len("uv sync"):].strip() or "--all-groups"
+            translated.append(
+                f"uv venv .venv && uv export --frozen --no-hashes --no-emit-project {extra_flags} -o /tmp/req.txt && "
+                "uv pip install --python .venv/bin/python -r /tmp/req.txt && "
+                "uv pip install --python .venv/bin/python --no-deps -e ."
+            )
         else:
             translated.append(cmd)
 
@@ -570,6 +618,7 @@ def _build_setup_script(commands: List[str], pip_index_url: Optional[str]) -> st
     shim_url = f"http://127.0.0.1:{EVAL_INDEX_SHIM_PORT}"
     body = " && ".join(translated)
     return (
+        'export PATH="/root/.local/bin:$PATH"; '
         f"export PIP_INDEX_URL={quoted_upstream}; "
         f"UPSTREAM_INDEX={quoted_upstream} SHIM_PORT={EVAL_INDEX_SHIM_PORT} "
         f"python3 /tmp/idx_shim.py & "
@@ -704,14 +753,14 @@ def _evaluate_one(
 def evaluate(
     name: str = DEFAULT_COPILOT_PROFILE,
     run_setup: bool = True,
-    run_repo_test: bool = True,
+    run_repo_test: bool = False,
 ) -> None:
     """Evaluate every arm's generated patches offline using CTXbench test suites.
 
     Args:
         name: Run folder under ``output/``.
         run_setup: Whether to prepare cached per-task eval images using ``setup_commands``.
-        run_repo_test: Whether to run repository regression tests.
+        run_repo_test: Whether to run full repository regression tests in addition to PR tests (default False).
     """
     run_dir = OUTPUT_DIR / name
     schedule = json.loads((run_dir / SCHEDULE_FILE).read_text(encoding="utf-8"))
@@ -922,6 +971,86 @@ def export_blind(name: str = DEFAULT_COPILOT_PROFILE, seed: int = SELECTION_SEED
     print(f"Blinded patches in {out}; key in {RESULTS_DIR / f'{name}_review_key.csv'}")
 
 
+def run_all(
+    name: str,
+    tasks: Any,
+    model: str = DEFAULT_COPILOT_MODEL,
+    judge_model: str = DEFAULT_JUDGE_MODEL,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    max_continues: int = DEFAULT_SOLVER_MAX_CONTINUES,
+    timeout_seconds: int = DEFAULT_SOLVER_TIMEOUT_SECONDS,
+    run_repo_test: bool = False,
+    seed: int = SELECTION_SEED,
+) -> None:
+    """Run the full experiment end to end in one command: extract, clean, freeze, run, check, evaluate, judge, summarize.
+
+    Existing recorded treatments in ``treatments/manifest.json`` are never modified; only
+    missing task IDs are extracted and cleaned before freezing and launching solvers.
+
+    Args:
+        name: Run folder name under ``output/`` and prefix under ``results/``.
+        tasks: List or comma-separated string of CTXbench task IDs.
+        model: Copilot model identifier for cleaning and solving.
+        judge_model: Cross-family judge model identifier.
+        reasoning_effort: Reasoning effort level.
+        max_continues: Max autopilot continuation turns for solver runs.
+        timeout_seconds: Per-solver-job wall-clock timeout in seconds.
+        run_repo_test: Whether to run full repository regression tests (default False, PR tests only).
+        seed: Random seed for job order and blinded review codes.
+    """
+    task_ids = _parse_task_ids(tasks, DEFAULT_COPILOT_PROFILE)
+    rows = _load_dataset_map(task_ids)
+    manifest = load_manifest()
+    missing_orig = [iid for iid in task_ids if iid not in (manifest.get("arms") or {}).get(ARM_ORIGINAL, {})]
+    missing_clean = [iid for iid in task_ids if iid not in (manifest.get("arms") or {}).get(ARM_CLEANED, {})]
+
+    if missing_orig or missing_clean:
+        manifest["frozen"] = False
+        save_manifest(manifest)
+        for iid in missing_orig:
+            print(f"Extracting original context file for {iid}...")
+            text = _extract_original_from_container(rows[iid])
+            record_treatment(manifest, ARM_ORIGINAL, iid, text)
+            save_manifest(manifest)
+            print(f"  Recorded {iid} original ({len(text.splitlines())} lines)")
+        if missing_clean:
+            clean(
+                model=model,
+                reasoning_effort=reasoning_effort,
+                tasks=missing_clean,
+            )
+        manifest = load_manifest()
+        manifest.update(
+            {
+                "frozen": True,
+                "frozen_at": datetime.now(timezone.utc).isoformat(),
+                "skill_sha256": sha256_text(SKILL_FILE.read_text(encoding="utf-8")),
+                "cleaner_prompt_sha256": sha256_text(CLEANER_PROMPT_TEMPLATE),
+            }
+        )
+        save_manifest(manifest)
+
+    run(
+        name=name,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        max_continues=max_continues,
+        timeout_seconds=timeout_seconds,
+        seed=seed,
+        tasks=task_ids,
+    )
+    check(name=name, model=model)
+    evaluate(name=name, run_setup=True, run_repo_test=run_repo_test)
+    export_blind(name=name, seed=seed)
+    judge(
+        name=name,
+        judge_model=judge_model,
+        solver_model=model,
+        reasoning_effort=reasoning_effort,
+    )
+    summarize(name=name)
+
+
 if __name__ == "__main__":
     fire.Fire(
         {
@@ -934,5 +1063,6 @@ if __name__ == "__main__":
             "judge": judge,
             "summarize": summarize,
             "export_blind": export_blind,
+            "run_all": run_all,
         }
     )
