@@ -95,6 +95,30 @@ python -m experiment.copilot_pilot judge --name two-task --judge-model claude-so
 python -m experiment.copilot_pilot summarize --name two-task
 ```
 
+## Bulky Repository Experiment v2
+
+Experiment v2 (`bulky-v2`) tests whether a static-text cleanup helps coding agents when stale,
+conflicting decisions are embedded in core repository documents. It uses minimal task prompts,
+unmarked dated drafts, an authoritative amendment, offline hidden tests, and blinded pairwise
+patch judging. V1 (`bulky-30`) remains unchanged.
+
+Run the 6-project calibration pilot before the full corpus:
+
+```bash
+python -m bulky_exp.v2_runner clean-all --pilot --model claude-opus-5.5 --reasoning-effort high
+python -m bulky_exp.v2_runner run-all --pilot --model claude-opus-5.5 --reasoning-effort high
+python -m bulky_exp.v2_runner evaluate-all --pilot --model claude-opus-5.5 --reasoning-effort high
+python -m bulky_exp.v2_runner judge-all --pilot --model claude-opus-5.5 --reasoning-effort high
+python -m bulky_exp.v2_runner pairwise-judge --pilot --model claude-opus-5.5 --reasoning-effort high
+python -m bulky_exp.v2_runner summarize --pilot --model claude-opus-5.5 --reasoning-effort high
+```
+
+The pilot contains 12 paired tasks (24 solver runs), one project per archetype and two projects
+per bloat tier. Solver outputs are checkpointed under `output/bulky-v2/`; frozen treatments are
+under `bulky_v2_treatments/`. Pass `--projects <project_id> ...` to run a specified subset. Once
+the pilot shows a meaningful baseline difficulty without a prompt or test leak, omit `--pilot`
+to run all 30 projects.
+
 ## Tests
 
 ```bash
