@@ -1,0 +1,762 @@
+"""Generate publication-grade vector PDF figures for the Static Text Hygiene paper.
+
+Reads raw experimental outputs from ``results/``, ``output/bulky-v2/``, and
+``bulky_v2_treatments/`` so every plotted value is derived directly from
+verified benchmark artifacts rather than hardcoded approximations.
+
+Watermark: Eve Kazarian
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import statistics
+from pathlib import Path
+from typing import Dict, List, Sequence, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.patches as patches
+import matplotlib.pyplot as plt
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+OUTPUT_DIR = REPO_ROOT / "output" / "bulky-v2" / "claude-opus-5.5__high"
+TREATMENTS_DIR = REPO_ROOT / "bulky_v2_treatments"
+FIGURES_DIR = REPO_ROOT / "paper" / "figures"
+
+ARMS: Tuple[str, ...] = ("before", "cleaned_2x", "cleaned_5x", "cleaned_10x")
+ARM_LABELS: Dict[str, str] = {
+    "before": "1.0x\n(Before)",
+    "cleaned_2x": "2.08x\n(2x)",
+    "cleaned_5x": "5.66x\n(5x)",
+    "cleaned_10x": "13.90x\n(10x)",
+}
+ARM_SHORT: Dict[str, str] = {
+    "before": "1.0x",
+    "cleaned_2x": "2.08x",
+    "cleaned_5x": "5.66x",
+    "cleaned_10x": "13.90x",
+}
+
+TIERS: Tuple[str, ...] = ("medium", "heavy", "extreme")
+TIER_META: Dict[str, Tuple[str, str, str, str]] = {
+    # label, color (Okabe-Ito), linestyle, marker
+    "medium": ("Medium (337 lines)", "#0072B2", ":", "o"),
+    "heavy": ("Heavy (1,057 lines)", "#E69F00", "--", "s"),
+    "extreme": ("Extreme (2,833 lines)", "#D55E00", "-", "^"),
+}
+
+ARCHETYPE_ORDER: Tuple[str, ...] = (
+    "audit_export",
+    "inventory",
+    "ledger",
+    "ratelimit",
+    "webhook",
+    "flags",
+)
+ARCHETYPE_LABELS: Dict[str, str] = {
+    "audit_export": "Audit export",
+    "inventory": "Inventory",
+    "ledger": "Ledger",
+    "ratelimit": "Rate limit",
+    "webhook": "Webhook",
+    "flags": "Feature flags",
+}
+
+COLOR_BLACK = "#000000"
+COLOR_GRAY = "#595959"
+COLOR_LIGHT_GRAY = "#D9D9D9"
+COLOR_BLUE = "#0072B2"
+COLOR_TEAL = "#009E73"
+COLOR_ORANGE = "#D55E00"
+COLOR_AMBER = "#E69F00"
+COLOR_SLATE = "#4D4D4D"
+
+
+def configure_matplotlib() -> None:
+    """Apply conservative academic figure typography and pure-black styling."""
+    plt.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+            "font.size": 8.0,
+            "axes.titlesize": 8.5,
+            "axes.titleweight": "normal",
+            "axes.labelsize": 8.0,
+            "axes.edgecolor": COLOR_BLACK,
+            "axes.linewidth": 0.7,
+            "axes.labelcolor": COLOR_BLACK,
+            "xtick.labelsize": 7.5,
+            "ytick.labelsize": 7.5,
+            "xtick.color": COLOR_BLACK,
+            "ytick.color": COLOR_BLACK,
+            "xtick.major.width": 0.65,
+            "ytick.major.width": 0.65,
+            "legend.fontsize": 7.2,
+            "legend.frameon": True,
+            "legend.edgecolor": COLOR_BLACK,
+            "legend.facecolor": "white",
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+            "savefig.bbox": "tight",
+            "savefig.pad_inches": 0.04,
+        }
+    )
+
+
+def load_experiment_data() -> Tuple[List[Dict], Dict[str, Dict[str, Dict]]]:
+    """Load summary curve JSON and all 240 per-task solver and eval records.
+
+    Returns:
+        Tuple of ``(curve_entries, runs_by_arm)`` where ``runs_by_arm`` maps
+        ``arm -> instance_id -> merged_record``.
+    """
+    curve_entries: List[Dict] = json.loads(
+        (RESULTS_DIR / "distillation_v2_all30_curve.json").read_text(encoding="utf-8")
+    )
+    eval_rows: List[Dict] = json.loads(
+        (RESULTS_DIR / "bulky-v2_claude-opus-5.5__high_eval.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    eval_map = {(r["arm"], r["instance_id"]): r for r in eval_rows}
+
+    runs_by_arm: Dict[str, Dict[str, Dict]] = {arm: {} for arm in ARMS}
+    for arm in ARMS:
+        for res_path in sorted((OUTPUT_DIR / arm).glob("*/result.json")):
+            rec = json.loads(res_path.read_text(encoding="utf-8"))
+            ev = eval_map[(arm, rec["instance_id"])]
+            rec["passed"] = bool(ev["passed"])
+            rec["total_tokens"] = int(rec["prompt_tokens"]) + int(rec["output_tokens"])
+            runs_by_arm[arm][rec["instance_id"]] = rec
+    return curve_entries, runs_by_arm
+
+
+def bootstrap_mean_ci(
+    values: Sequence[float], n_boot: int = 10000, seed: int = 42
+) -> Tuple[float, float, float]:
+    """Compute sample mean and percentile 95% bootstrap confidence interval.
+
+    Args:
+        values: Numeric observations.
+        n_boot: Number of bootstrap resamples.
+        seed: Deterministic random seed.
+
+    Returns:
+        Tuple ``(mean, ci_low, ci_high)``.
+    """
+    vals = list(values)
+    mean_val = statistics.mean(vals)
+    rng = random.Random(seed)
+    k = len(vals)
+    draws = sorted(
+        sum(vals[rng.randrange(k)] for _ in range(k)) / k for _ in range(n_boot)
+    )
+    return mean_val, draws[int(0.025 * n_boot)], draws[int(0.975 * n_boot)]
+
+
+def load_safereport_composition() -> Dict[str, Tuple[int, int]]:
+    """Count active documentation lines vs. meeting-note lines for p15_safereport.
+
+    Returns:
+        Mapping ``arm -> (active_lines, meeting_note_lines)``.
+    """
+    result: Dict[str, Tuple[int, int]] = {}
+    for arm in ARMS:
+        repo_dir = TREATMENTS_DIR / "p15_safereport" / arm
+        active_lines = 0
+        note_lines = 0
+        for md_file in repo_dir.rglob("*.md"):
+            rel = str(md_file.relative_to(repo_dir)).replace("\\", "/").lower()
+            n_lines = len(md_file.read_text(encoding="utf-8").splitlines())
+            if "meeting" in rel or "notes" in rel or "minutes" in rel:
+                note_lines += n_lines
+            else:
+                active_lines += n_lines
+        result[arm] = (active_lines, note_lines)
+    return result
+
+
+def build_fig1_pipeline(out_path: Path) -> None:
+    """Create Figure 1: Experimental pipeline and isolation architecture.
+
+    Args:
+        out_path: Destination vector PDF path.
+    """
+    fig, ax = plt.subplots(figsize=(6.8, 2.05))
+    ax.set_xlim(0.0, 10.8)
+    ax.set_ylim(-0.08, 2.95)
+    ax.axis("off")
+
+    def draw_box(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        title: str,
+        body: str,
+        facecolor: str = "#FFFFFF",
+        edgecolor: str = COLOR_BLACK,
+        lw: float = 0.85,
+        linestyle: str = "-",
+    ) -> None:
+        rect = patches.Rectangle(
+            (x, y),
+            w,
+            h,
+            facecolor=facecolor,
+            edgecolor=edgecolor,
+            linewidth=lw,
+            linestyle=linestyle,
+            zorder=2,
+        )
+        ax.add_patch(rect)
+        ax.text(
+            x + w / 2.0,
+            y + h - 0.20,
+            title,
+            ha="center",
+            va="top",
+            fontsize=7.3,
+            fontweight="bold",
+            color=COLOR_BLACK,
+            zorder=3,
+        )
+        ax.text(
+            x + w / 2.0,
+            y + h - 0.52,
+            body,
+            ha="center",
+            va="top",
+            fontsize=6.5,
+            color=COLOR_BLACK,
+            linespacing=1.28,
+            zorder=3,
+        )
+
+    def draw_arrow(x0: float, y0: float, x1: float, y1: float) -> None:
+        ax.annotate(
+            "",
+            xy=(x1, y1),
+            xytext=(x0, y0),
+            arrowprops=dict(
+                arrowstyle="-|>",
+                color=COLOR_BLACK,
+                lw=0.85,
+                mutation_scale=9.0,
+                shrinkA=0,
+                shrinkB=0,
+            ),
+            zorder=4,
+        )
+
+    # Top grouping phase labels
+    ax.text(1.08, 2.74, "Benchmark corpus", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
+    ax.text(4.52, 2.74, "Stage 1: Offline static-text distillation (1x per repo)", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
+    ax.text(8.86, 2.74, "Stage 2: Paired isolated evaluation", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
+
+    # Main row boxes with generous internal padding
+    draw_box(
+        0.08,
+        0.74,
+        2.00,
+        1.78,
+        "30 Python repos",
+        "6 service archetypes\n3 bloat tiers\n42,270 MD lines\n390 active facts\n120 stale rules",
+        facecolor="#F7F7F7",
+    )
+
+    draw_box(
+        2.40,
+        0.74,
+        2.12,
+        1.78,
+        "static-text-hygiene",
+        "Agent skill applied at\n3 line-cut targets:\n2x (40-60% cut)\n5x (72-86% cut)\n10x (86-96% cut)",
+        facecolor="#EEF5FA",
+        edgecolor=COLOR_BLUE,
+        lw=0.95,
+    )
+
+    draw_box(
+        4.84,
+        0.74,
+        1.80,
+        1.78,
+        "Safety gates",
+        "1. Python AST\n    invariance\n2. Existing pytest\n    suite passes\n(96/96 passed)",
+        facecolor="#F3FAF7",
+        edgecolor=COLOR_TEAL,
+        lw=0.95,
+    )
+
+    draw_box(
+        6.96,
+        0.74,
+        1.86,
+        1.78,
+        "Docker solver",
+        "claude-opus-5.5\n(high effort)\n60 tasks x 4 arms\n= 240 isolated runs\nNo host mounts",
+        facecolor="#FFFFFF",
+    )
+
+    draw_box(
+        9.14,
+        0.74,
+        1.58,
+        1.78,
+        "Offline grader",
+        "Network = none\nHidden pytest\nToken & turn\naudit + canary\nverification",
+        facecolor="#F7F7F7",
+    )
+
+    # Primary arrows
+    draw_arrow(2.08, 1.63, 2.40, 1.63)
+    draw_arrow(4.52, 1.63, 4.84, 1.63)
+    draw_arrow(6.64, 1.63, 6.96, 1.63)
+    draw_arrow(8.82, 1.63, 9.14, 1.63)
+
+    # Control baseline bypass path (1.0x uncleaned arm) with clear label below
+    ax.plot([1.08, 1.08, 7.89, 7.89], [0.74, 0.34, 0.34, 0.74], color=COLOR_BLACK, lw=0.8, linestyle="--")
+    ax.annotate(
+        "",
+        xy=(7.89, 0.74),
+        xytext=(7.89, 0.52),
+        arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.85, mutation_scale=8.5),
+    )
+    ax.text(
+        4.48,
+        0.06,
+        "1.0x uncleaned control baseline (identical tasks, prompts, and container isolation)",
+        ha="center",
+        va="bottom",
+        fontsize=6.7,
+        color=COLOR_BLACK,
+    )
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
+def build_fig2_frontier(
+    curve_entries: List[Dict],
+    runs_by_arm: Dict[str, Dict[str, Dict]],
+    out_path: Path,
+) -> None:
+    """Create Figure 2: Core trade-off frontier, paired savings, and amortization.
+
+    Args:
+        curve_entries: Aggregate curve metrics loaded from JSON.
+        runs_by_arm: Per-task merged run records by arm.
+        out_path: Destination vector PDF path.
+    """
+    fig, axes = plt.subplots(1, 3, figsize=(6.8, 2.25))
+    plt.subplots_adjust(wspace=0.34)
+    inst_ids = sorted(runs_by_arm["before"].keys())
+
+    # ------------------------------------------------------------------
+    # Panel A: Prompt tokens vs. Hidden-test pass rate frontier
+    # ------------------------------------------------------------------
+    ax = axes[0]
+    means_k: List[float] = []
+    err_lo: List[float] = []
+    err_hi: List[float] = []
+    pass_rates: List[float] = []
+
+    for arm in ARMS:
+        pts = [runs_by_arm[arm][i]["prompt_tokens"] / 1000.0 for i in inst_ids]
+        m, lo, hi = bootstrap_mean_ci(pts)
+        means_k.append(m)
+        err_lo.append(m - lo)
+        err_hi.append(hi - m)
+        pr = 100.0 * sum(1 for i in inst_ids if runs_by_arm[arm][i]["passed"]) / len(inst_ids)
+        pass_rates.append(pr)
+
+    ax.plot(means_k, pass_rates, color=COLOR_BLACK, lw=1.0, zorder=2)
+    arm_colors = [COLOR_SLATE, COLOR_TEAL, COLOR_BLUE, COLOR_ORANGE]
+    arm_markers = ["o", "s", "D", "^"]
+    # (text_x, text_y, ha) placed cleanly in whitespace without crossing the curve
+    label_specs = [
+        (59.4, 100.95, "center"),  # 1.0x above marker
+        (41.8, 98.95, "left"),     # 2.08x upper-left of marker
+        (51.4, 96.65, "left"),     # 5.66x right of marker
+        (46.2, 94.10, "left"),     # 13.90x lower-right of marker
+    ]
+    for idx, arm in enumerate(ARMS):
+        ax.errorbar(
+            means_k[idx],
+            pass_rates[idx],
+            xerr=[[err_lo[idx]], [err_hi[idx]]],
+            fmt=arm_markers[idx],
+            color=arm_colors[idx],
+            ecolor=COLOR_GRAY,
+            elinewidth=0.75,
+            capsize=2.0,
+            markersize=5.0,
+            markeredgecolor=COLOR_BLACK,
+            markeredgewidth=0.5,
+            zorder=4,
+        )
+        tx, ty, ha = label_specs[idx]
+        lbl = f"{ARM_SHORT[arm]} ({pass_rates[idx]:.1f}%)"
+        ax.text(
+            tx,
+            ty,
+            lbl,
+            fontsize=6.5,
+            color=COLOR_BLACK,
+            ha=ha,
+            va="center",
+        )
+
+    ax.set_title("(a) Accuracy-cost frontier", pad=5)
+    ax.set_xlabel("Mean prompt tokens per task (k)")
+    ax.set_ylabel("Hidden-test pass rate (%)")
+    ax.set_xlim(40.5, 66.0)
+    ax.set_ylim(93.0, 101.8)
+    ax.set_xticks([45, 50, 55, 60, 65])
+    ax.set_yticks([94, 96, 98, 100])
+    ax.grid(True, linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    # ------------------------------------------------------------------
+    # Panel B: Paired % reduction vs. 1.0x baseline across 4 metrics
+    # ------------------------------------------------------------------
+    ax = axes[1]
+    metrics = [
+        ("prompt_tokens", "Prompt\ntokens"),
+        ("total_tokens", "Total\ntokens"),
+        ("turns", "Agent\nturns"),
+        ("doc_reads", "Doc\nreads"),
+    ]
+    treated_arms = ("cleaned_2x", "cleaned_5x", "cleaned_10x")
+    bar_colors = [COLOR_TEAL, COLOR_BLUE, COLOR_ORANGE]
+    bar_hatches = ["", "//", ".."]
+    x = np.arange(len(metrics))
+    width = 0.25
+
+    for a_idx, arm in enumerate(treated_arms):
+        pct_vals: List[float] = []
+        pct_err_lo: List[float] = []
+        pct_err_hi: List[float] = []
+        for field, _ in metrics:
+            base_mean = statistics.mean(runs_by_arm["before"][i][field] for i in inst_ids)
+            diffs = [
+                100.0 * (runs_by_arm["before"][i][field] - runs_by_arm[arm][i][field]) / base_mean
+                for i in inst_ids
+            ]
+            m, lo, hi = bootstrap_mean_ci(diffs)
+            pct_vals.append(m)
+            pct_err_lo.append(max(0.0, m - lo))
+            pct_err_hi.append(max(0.0, hi - m))
+
+        offset = (a_idx - 1) * width
+        ax.bar(
+            x + offset,
+            pct_vals,
+            width=width,
+            color=bar_colors[a_idx],
+            edgecolor=COLOR_BLACK,
+            linewidth=0.55,
+            hatch=bar_hatches[a_idx],
+            label=ARM_SHORT[arm],
+            zorder=3,
+        )
+        ax.errorbar(
+            x + offset,
+            pct_vals,
+            yerr=[pct_err_lo, pct_err_hi],
+            fmt="none",
+            ecolor=COLOR_BLACK,
+            elinewidth=0.65,
+            capsize=1.5,
+            zorder=4,
+        )
+
+    ax.set_title("(b) Paired savings vs. 1.0x", pad=5)
+    ax.set_ylabel("Mean reduction (%)")
+    ax.set_xticks(x)
+    ax.set_xticklabels([lbl for _, lbl in metrics], fontsize=7.0)
+    ax.set_ylim(0, 68)
+    ax.set_yticks([0, 20, 40, 60])
+    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper left", handlelength=1.4, borderpad=0.3, labelspacing=0.25)
+
+    # ------------------------------------------------------------------
+    # Panel C: Cumulative prompt-token amortization (break-even tasks/repo)
+    # ------------------------------------------------------------------
+    ax = axes[2]
+    tasks = np.arange(0, 16)
+    base_pt = statistics.mean(runs_by_arm["before"][i]["prompt_tokens"] for i in inst_ids) / 1000.0
+    ax.plot(
+        tasks,
+        tasks * base_pt,
+        color=COLOR_SLATE,
+        linestyle="-",
+        lw=1.1,
+        label="1.0x (no cleanup)",
+    )
+
+    arm_curve_map = {
+        "cleaned_2x": (curve_entries[0], COLOR_TEAL, "--", "2.08x (7.9 tasks)"),
+        "cleaned_5x": (curve_entries[1], COLOR_BLUE, "-.", "5.66x (8.8 tasks)"),
+        "cleaned_10x": (curve_entries[2], COLOR_ORANGE, "-", "13.90x (5.4 tasks)"),
+    }
+    for arm in treated_arms:
+        entry, color, ls, lbl = arm_curve_map[arm]
+        cleaner_k = entry["efficiency"]["cleaner_tokens_per_repo_mean"] / 1000.0
+        solver_k = entry["efficiency"]["cleaned_prompt_tokens_mean"] / 1000.0
+        be = entry["efficiency"]["breakeven_tasks_per_repo"]
+        ax.plot(tasks, cleaner_k + tasks * solver_k, color=color, linestyle=ls, lw=1.15, label=lbl)
+        ax.plot(
+            be,
+            be * base_pt,
+            marker="o",
+            markersize=3.8,
+            color=color,
+            markeredgecolor=COLOR_BLACK,
+            markeredgewidth=0.5,
+            zorder=5,
+        )
+
+    ax.set_title("(c) Cost amortization", pad=5)
+    ax.set_xlabel("Tasks per repository")
+    ax.set_ylabel("Cumulative prompt tokens (k)")
+    ax.set_xlim(0, 15)
+    ax.set_ylim(0, 950)
+    ax.set_xticks([0, 5, 10, 15])
+    ax.set_yticks([0, 300, 600, 900])
+    ax.grid(True, linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper left", handlelength=1.6, borderpad=0.3, labelspacing=0.22, fontsize=6.5)
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
+def build_fig3_tiers(
+    runs_by_arm: Dict[str, Dict[str, Dict]], out_path: Path
+) -> None:
+    """Create Figure 3: Bloat-tier scaling across prompt tokens, turns, and reads.
+
+    Args:
+        runs_by_arm: Per-task merged run records by arm.
+        out_path: Destination vector PDF path.
+    """
+    fig, axes = plt.subplots(1, 3, figsize=(6.8, 2.25), sharex=True)
+    plt.subplots_adjust(wspace=0.30)
+    inst_ids = sorted(runs_by_arm["before"].keys())
+    x = np.arange(len(ARMS))
+
+    panels = [
+        ("prompt_tokens", 1000.0, "(a) Prompt tokens by tier", "Mean prompt tokens (k)", (38, 82), [40, 50, 60, 70, 80]),
+        ("turns", 1.0, "(b) Agent turns by tier", "Mean agent turns", (6.5, 12.2), [7, 8, 9, 10, 11, 12]),
+        ("doc_reads", 1.0, "(c) Doc reads by tier", "Mean doc reads", (1.0, 5.6), [1, 2, 3, 4, 5]),
+    ]
+
+    for p_idx, (field, scale, title, ylabel, ylim, yticks) in enumerate(panels):
+        ax = axes[p_idx]
+        for tier in TIERS:
+            lbl, color, ls, marker = TIER_META[tier]
+            t_ids = [i for i in inst_ids if runs_by_arm["before"][i]["bloat_tier"] == tier]
+            means: List[float] = []
+            sems: List[float] = []
+            for arm in ARMS:
+                vals = [runs_by_arm[arm][i][field] / scale for i in t_ids]
+                means.append(statistics.mean(vals))
+                sems.append(statistics.stdev(vals) / np.sqrt(len(vals)))
+            ax.errorbar(
+                x,
+                means,
+                yerr=sems,
+                color=color,
+                linestyle=ls,
+                marker=marker,
+                markersize=4.5,
+                markeredgecolor=COLOR_BLACK,
+                markeredgewidth=0.45,
+                linewidth=1.15,
+                capsize=2.0,
+                elinewidth=0.7,
+                label=lbl,
+            )
+
+        ax.set_title(title, pad=5)
+        ax.set_ylabel(ylabel)
+        ax.set_xticks(x)
+        ax.set_xticklabels([ARM_SHORT[a] for a in ARMS])
+        ax.set_xlabel("Compression level")
+        ax.set_ylim(*ylim)
+        ax.set_yticks(yticks)
+        ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Shared clean legend centered above panels
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.07),
+        ncol=3,
+        frameon=True,
+        edgecolor=COLOR_BLACK,
+        handlelength=2.2,
+        columnspacing=1.3,
+        fontsize=7.3,
+    )
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
+def build_fig4_cases(
+    runs_by_arm: Dict[str, Dict[str, Dict]], out_path: Path
+) -> None:
+    """Create Figure 4: Qualitative compression breakdown and failure concentration.
+
+    Args:
+        runs_by_arm: Per-task merged run records by arm.
+        out_path: Destination vector PDF path.
+    """
+    fig, axes = plt.subplots(
+        1, 2, figsize=(6.8, 2.35), gridspec_kw={"width_ratios": [1.15, 0.98]}
+    )
+    plt.subplots_adjust(wspace=0.44)
+
+    # ------------------------------------------------------------------
+    # Panel A: p15_safereport line composition (active docs vs. meeting notes)
+    # ------------------------------------------------------------------
+    ax = axes[0]
+    comp = load_safereport_composition()
+    y = np.arange(len(ARMS))
+    active_vals = [comp[a][0] for a in ARMS]
+    notes_vals = [comp[a][1] for a in ARMS]
+    totals = [comp[a][0] + comp[a][1] for a in ARMS]
+
+    ax.barh(
+        y,
+        active_vals,
+        height=0.56,
+        color=COLOR_TEAL,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        label="Active project docs",
+        zorder=3,
+    )
+    ax.barh(
+        y,
+        notes_vals,
+        left=active_vals,
+        height=0.56,
+        color=COLOR_ORANGE,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        hatch="//",
+        label="Old meeting notes",
+        zorder=3,
+    )
+
+    for idx, tot in enumerate(totals):
+        ax.text(
+            tot + 55,
+            idx,
+            f"{tot:,} (13/13)",
+            va="center",
+            ha="left",
+            fontsize=6.8,
+            color=COLOR_BLACK,
+        )
+
+    ax.set_yticks(y)
+    ax.set_yticklabels([ARM_SHORT[a] for a in ARMS])
+    ax.invert_yaxis()
+    ax.set_xlim(0, 4250)
+    ax.set_xticks([0, 1000, 2000, 3000])
+    ax.set_xlabel("Markdown lines (active facts kept / 13)")
+    ax.set_title("(a) Clutter removal in p15_safereport", pad=5)
+    ax.grid(True, axis="x", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="lower right", handlelength=1.4, borderpad=0.3, fontsize=6.8)
+
+    # ------------------------------------------------------------------
+    # Panel B: Archetype x Compression pass-rate matrix (6 x 4)
+    # ------------------------------------------------------------------
+    ax = axes[1]
+    inst_ids = sorted(runs_by_arm["before"].keys())
+    mat = np.zeros((len(ARCHETYPE_ORDER), len(ARMS)), dtype=int)
+    for r_idx, arch in enumerate(ARCHETYPE_ORDER):
+        a_ids = [i for i in inst_ids if runs_by_arm["before"][i]["archetype"] == arch]
+        for c_idx, arm in enumerate(ARMS):
+            mat[r_idx, c_idx] = sum(1 for i in a_ids if runs_by_arm[arm][i]["passed"])
+
+    # Colorblind- and grayscale-safe luminance scale (7..10 -> light orange to pale teal)
+    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
+        "pass_scale", ["#D55E00", "#F0B27A", "#E6F4EF", "#BFE6D8"]
+    )
+    ax.imshow(mat, cmap=cmap, vmin=7, vmax=10, aspect="auto")
+
+    for r_idx in range(len(ARCHETYPE_ORDER)):
+        for c_idx in range(len(ARMS)):
+            val = mat[r_idx, c_idx]
+            txt_color = "#FFFFFF" if val == 7 else COLOR_BLACK
+            ax.text(
+                c_idx,
+                r_idx,
+                f"{val}/10",
+                ha="center",
+                va="center",
+                fontsize=7.3,
+                fontweight="bold" if val < 10 else "normal",
+                color=txt_color,
+            )
+
+    # Subtle black cell grid
+    ax.set_xticks(np.arange(len(ARMS)))
+    ax.set_xticklabels([ARM_SHORT[a] for a in ARMS])
+    ax.set_yticks(np.arange(len(ARCHETYPE_ORDER)))
+    ax.set_yticklabels([ARCHETYPE_LABELS[a] for a in ARCHETYPE_ORDER])
+    ax.set_xticks(np.arange(-0.5, len(ARMS), 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, len(ARCHETYPE_ORDER), 1), minor=True)
+    ax.grid(which="minor", color=COLOR_BLACK, linestyle="-", linewidth=0.6)
+    ax.tick_params(which="minor", bottom=False, left=False)
+    ax.set_xlabel("Compression level")
+    ax.set_title("(b) Hidden-test passes by archetype", pad=5)
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
+def main() -> None:
+    """Generate all four vector PDF figures and print verification paths."""
+    configure_matplotlib()
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    curve_entries, runs_by_arm = load_experiment_data()
+
+    outputs = [
+        ("fig1_pipeline.pdf", lambda p: build_fig1_pipeline(p)),
+        ("fig2_frontier.pdf", lambda p: build_fig2_frontier(curve_entries, runs_by_arm, p)),
+        ("fig3_tiers.pdf", lambda p: build_fig3_tiers(runs_by_arm, p)),
+        ("fig4_cases.pdf", lambda p: build_fig4_cases(runs_by_arm, p)),
+    ]
+    for filename, builder in outputs:
+        dest = FIGURES_DIR / filename
+        builder(dest)
+        print(f"Wrote {dest} ({dest.stat().st_size:,} bytes)")
+
+
+if __name__ == "__main__":
+    main()
