@@ -1,0 +1,581 @@
+diff --git a/src/rolloutctl/audit.py b/src/rolloutctl/audit.py
+index 951fd9a..60c8157 100755
+--- a/src/rolloutctl/audit.py
++++ b/src/rolloutctl/audit.py
+@@ -6,9 +6,29 @@ import uuid
+ from typing import Any, Dict, List
+ 
+ from rolloutctl.clock import format_utc_iso, utc_now
+-from rolloutctl.errors import TenantIsolationError
++from rolloutctl.errors import InvalidValueError, TenantIsolationError
+ from rolloutctl.models import AuditEvent
+ 
++SENSITIVE_KEYS = {"ctl_secret", "owner_email", "deploy_token", "webhook_secret"}
++REDACTED = "[REDACTED]"
++
++
++def redact_sensitive_fields(value: Any) -> Any:
++    """Return a deep-redacted copy of ``value`` for configured sensitive keys."""
++    if isinstance(value, dict):
++        redacted: Dict[str, Any] = {}
++        for k, v in value.items():
++            if isinstance(k, str) and k.lower() in SENSITIVE_KEYS:
++                redacted[k] = REDACTED
++            else:
++                redacted[k] = redact_sensitive_fields(v)
++        return redacted
++    if isinstance(value, list):
++        return [redact_sensitive_fields(v) for v in value]
++    if isinstance(value, tuple):
++        return tuple(redact_sensitive_fields(v) for v in value)
++    return value
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -24,4 +44,19 @@ class AuditLogger:
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        if not isinstance(action, str) or not action.strip():
++            raise InvalidValueError("action must be a non-empty string")
++        if not isinstance(details, dict):
++            raise InvalidValueError("details must be a dict")
++
++        event = AuditEvent(
++            event_id=str(uuid.uuid4()),
++            tenant_id=tenant_id.strip(),
++            action=action.strip(),
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redact_sensitive_fields(details),
++        )
++        self._events.append(event)
++        return event
+diff --git a/src/rolloutctl/delivery.py b/src/rolloutctl/delivery.py
+index 877e3ae..5fd4758 100755
+--- a/src/rolloutctl/delivery.py
++++ b/src/rolloutctl/delivery.py
+@@ -1,13 +1,22 @@
+ """Signed delivery, retry/DLQ dispatcher, and tenant export bundler for RolloutCtl Rings."""
+ 
+ 
+-
++import hashlib
++import hmac
++import json
++import time
++from dataclasses import asdict
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from rolloutctl.audit import AuditLogger
++from rolloutctl.audit import AuditLogger, redact_sensitive_fields
++from rolloutctl.clock import format_utc_iso, utc_now
++from rolloutctl.errors import TenantIsolationError
+ from rolloutctl.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
++_RETRYABLE_BACKOFFS = [2, 4]
++_MAX_ATTEMPTS = 3
++_REDACTED = "[REDACTED]"
+ 
+ 
+ class DeliveryAndExportService:
+@@ -19,11 +28,28 @@ class DeliveryAndExportService:
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        signed = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        digest = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
++        return {
++            "X-RolloutCtl-Epoch": str(timestamp_unix),
++            "X-RolloutCtl-Hmac": f"v3={digest}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        epoch_value = headers.get("X-RolloutCtl-Epoch")
++        provided_sig = headers.get("X-RolloutCtl-Hmac")
++        if not isinstance(epoch_value, str) or not isinstance(provided_sig, str):
++            return False
++        if not provided_sig.startswith("v3="):
++            return False
++        try:
++            epoch = int(epoch_value)
++        except ValueError:
++            return False
++        expected_sig = self.build_headers(payload, secret, epoch)["X-RolloutCtl-Hmac"]
++        return hmac.compare_digest(expected_sig, provided_sig)
+ 
+     def deliver_with_retries(
+         self,
+@@ -35,8 +61,122 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        tenant = self._validate_tenant(tenant_id)
++        attempts = 0
++        backoff_seconds: List[int] = []
++        last_status_code: Optional[int] = None
++        last_error_message = ""
++
++        for attempts in range(1, _MAX_ATTEMPTS + 1):
++            headers = self.build_headers(payload, secret, int(time.time()))
++            try:
++                status_code = transport(url, payload, headers)
++                last_status_code = status_code
++            except Exception as exc:
++                last_error_message = self._sanitize_error_message(str(exc), payload, secret)
++                retryable = True
++            else:
++                if 200 <= status_code < 300:
++                    if audit_logger is not None:
++                        audit_logger.record_event(
++                            tenant,
++                            "delivery_succeeded",
++                            {
++                                "url": url,
++                                "attempts": attempts,
++                                "status_code": status_code,
++                                "payload": payload,
++                            },
++                        )
++                    return DeliveryResult(
++                        delivered=True,
++                        status="delivered",
++                        attempts=attempts,
++                        last_status_code=status_code,
++                        backoff_seconds=backoff_seconds,
++                    )
++
++                retryable = status_code == 429 or 500 <= status_code <= 599
++                last_error_message = f"delivery failed with status {status_code}"
++
++            if retryable and attempts < _MAX_ATTEMPTS:
++                backoff_seconds.append(_RETRYABLE_BACKOFFS[attempts - 1])
++                continue
++            break
++
++        dead_letter = DeadLetterRecord(
++            tenant_id=tenant,
++            url=url,
++            payload=redact_sensitive_fields(payload),
++            attempts=attempts,
++            last_status_code=last_status_code,
++            status="dead_lettered",
++            created_at_utc=format_utc_iso(utc_now()),
++            error_message=self._sanitize_error_message(last_error_message, payload, secret),
++        )
++        self.dead_letters.append(dead_letter)
++        if audit_logger is not None:
++            audit_logger.record_event(
++                tenant,
++                "delivery_dead_lettered",
++                {
++                    "url": url,
++                    "attempts": attempts,
++                    "status_code": last_status_code,
++                    "backoff_seconds": backoff_seconds,
++                    "error_message": dead_letter.error_message,
++                    "payload": payload,
++                },
++            )
++        return DeliveryResult(
++            delivered=False,
++            status="dead_lettered",
++            attempts=attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=backoff_seconds,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        tenant = self._validate_tenant(tenant_id)
++        tenant_records = [r for r in self._records_provider() if r.tenant_id == tenant]
++        tenant_records.sort(key=lambda r: (r.created_at_utc, r.record_id))
++        redacted_records = [redact_sensitive_fields(asdict(record)) for record in tenant_records]
++        return {
++            "schema_version": "3",
++            "tenant_id": tenant,
++            "exported_at_utc": format_utc_iso(utc_now()),
++            "records": redacted_records,
++        }
++
++    @staticmethod
++    def _validate_tenant(tenant_id: str) -> str:
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        return tenant_id.strip()
++
++    @staticmethod
++    def _collect_sensitive_values(value: Any, collected: List[str]) -> None:
++        if isinstance(value, dict):
++            for key, inner in value.items():
++                if isinstance(key, str) and key.lower() in {"ctl_secret", "owner_email", "deploy_token", "webhook_secret"}:
++                    if isinstance(inner, str) and inner:
++                        collected.append(inner)
++                DeliveryAndExportService._collect_sensitive_values(inner, collected)
++        elif isinstance(value, list):
++            for inner in value:
++                DeliveryAndExportService._collect_sensitive_values(inner, collected)
++        elif isinstance(value, tuple):
++            for inner in value:
++                DeliveryAndExportService._collect_sensitive_values(inner, collected)
++
++    @classmethod
++    def _sanitize_error_message(cls, message: str, payload: Dict[str, Any], secret: str) -> str:
++        sanitized = message
++        sensitive_values: List[str] = []
++        if isinstance(secret, str) and secret:
++            sensitive_values.append(secret)
++        cls._collect_sensitive_values(payload, sensitive_values)
++        for value in sensitive_values:
++            sanitized = sanitized.replace(value, _REDACTED)
++        return sanitized
+diff --git a/src/rolloutctl/service.py b/src/rolloutctl/service.py
+index 39d9746..f640c93 100755
+--- a/src/rolloutctl/service.py
++++ b/src/rolloutctl/service.py
+@@ -3,6 +3,7 @@
+ 
+ 
+ import hashlib
++import copy
+ import uuid
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+@@ -11,7 +12,6 @@ from rolloutctl.errors import (
+     IdempotencyConflictError,
+     InvalidCodeError,
+     InvalidValueError,
+-    LimitExceededError,
+     RecordNotFoundError,
+     TenantIsolationError,
+ )
+@@ -30,9 +30,17 @@ def _validate_code(code: str) -> str:
+     return code
+ 
+ 
+-def _validate_positive_int(val: Any) -> int:
+-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+-        raise InvalidValueError(f"rollout_bps must be a positive int, got {val!r}")
++def _validate_non_empty_string(value: Any, field_name: str) -> str:
++    if not isinstance(value, str) or not value.strip():
++        raise InvalidValueError(f"{field_name} must be a non-empty string")
++    return value.strip()
++
++
++def _validate_rollout_bps(val: Any) -> int:
++    if isinstance(val, bool) or not isinstance(val, int):
++        raise InvalidValueError(f"rollout_bps must be an int in [0, 10000], got {val!r}")
++    if not 0 <= val <= 10000:
++        raise InvalidValueError(f"rollout_bps must be in [0, 10000], got {val!r}")
+     return val
+ 
+ 
+@@ -62,8 +70,66 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Append a new immutable rollout record (0 <= rollout_bps <= 10000) with idempotency."""
+-        raise NotImplementedError("Implement upsert_rollout per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        key = _validate_non_empty_string(idempotency_key, "idempotency_key")
++        requested_payload = {
++            "tenant_id": tenant,
++            "code": code,
++            "flag_key": flag_key,
++            "rollout_bps": rollout_bps,
++            "metadata": copy.deepcopy(metadata) if metadata is not None else {},
++        }
++        idem_scope = (tenant, key)
++        existing = self._idempotency.get(idem_scope)
++        if existing is not None:
++            existing_payload, existing_record = existing
++            if existing_payload == requested_payload:
++                return existing_record
++            raise IdempotencyConflictError(
++                f"idempotency key {key!r} for tenant {tenant!r} already used with different payload"
++            )
++
++        validated_code = _validate_code(code)
++        validated_flag_key = _validate_non_empty_string(flag_key, "flag_key")
++        validated_rollout_bps = _validate_rollout_bps(rollout_bps)
++        if metadata is None:
++            record_metadata: Dict[str, Any] = {}
++        elif isinstance(metadata, dict):
++            record_metadata = copy.deepcopy(metadata)
++        else:
++            raise InvalidValueError("metadata must be a dict when provided")
++
++        record_metadata["flag_key"] = validated_flag_key
++        record = DomainRecord(
++            record_id=str(uuid.uuid4()),
++            tenant_id=tenant,
++            record_type="rollout",
++            code=validated_code,
++            value=validated_rollout_bps,
++            idempotency_key=key,
++            created_at_utc=format_utc_iso(utc_now()),
++            metadata=record_metadata,
++        )
++        self._records.append(record)
++        self._idempotency[idem_scope] = (requested_payload, record)
++        return record
+ 
+     def evaluate_flag(self, tenant_id: str, code: str, flag_key: str, subject_id: str) -> bool:
+         """Evaluate whether ``subject_id`` is enabled using the latest rollout record for (tenant_id, code, flag_key)."""
+-        raise NotImplementedError("Implement evaluate_flag per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        validated_code = _validate_code(code)
++        validated_flag_key = _validate_non_empty_string(flag_key, "flag_key")
++        validated_subject_id = _validate_non_empty_string(subject_id, "subject_id")
++
++        for record in reversed(self._records):
++            if record.tenant_id != tenant:
++                continue
++            if record.record_type != "rollout" or record.code != validated_code:
++                continue
++            if record.metadata.get("flag_key") != validated_flag_key:
++                continue
++            bucket = self.deterministic_bucket(tenant, validated_flag_key, validated_subject_id)
++            return bucket < record.value
++        raise RecordNotFoundError(
++            f"No rollout record found for tenant={tenant!r}, code={validated_code!r}, flag_key={validated_flag_key!r}"
++        )
+diff --git a/tests/test_rolloutctl_rings.py b/tests/test_rolloutctl_rings.py
+new file mode 100644
+index 0000000..6666984
+--- /dev/null
++++ b/tests/test_rolloutctl_rings.py
+@@ -0,0 +1,224 @@
++from rolloutctl.audit import AuditLogger
++from rolloutctl.delivery import DeliveryAndExportService
++from rolloutctl.errors import (
++    IdempotencyConflictError,
++    InvalidCodeError,
++    InvalidValueError,
++    RecordNotFoundError,
++    TenantIsolationError,
++)
++from rolloutctl.service import CoreService
++
++
++def test_upsert_and_evaluate_latest_record() -> None:
++    svc = CoreService()
++    svc.upsert_rollout("tenant-a", "CANARY", "dark-mode", 10000, "k-1", {"note": "wide"})
++    assert svc.evaluate_flag("tenant-a", "CANARY", "dark-mode", "user-1") is True
++
++    svc.upsert_rollout("tenant-a", "CANARY", "dark-mode", 0, "k-2", {"note": "off"})
++    assert svc.evaluate_flag("tenant-a", "CANARY", "dark-mode", "user-1") is False
++
++
++def test_rollout_bps_validation_and_code_validation() -> None:
++    svc = CoreService()
++    for bad in (True, 1.5, -1, 10001):
++        try:
++            svc.upsert_rollout("tenant-a", "CANARY", "dark-mode", bad, f"k-{bad!r}")
++        except InvalidValueError:
++            pass
++        else:
++            raise AssertionError(f"expected InvalidValueError for rollout_bps={bad!r}")
++
++    try:
++        svc.upsert_rollout("tenant-a", "ALPHA", "dark-mode", 100, "k-invalid-code")
++    except InvalidCodeError:
++        pass
++    else:
++        raise AssertionError("expected InvalidCodeError")
++
++
++def test_idempotency_same_payload_returns_existing_record() -> None:
++    svc = CoreService()
++    metadata = {"nested": {"owner_email": "owner@example.com"}}
++    first = svc.upsert_rollout("tenant-a", "BETA", "f1", 2000, "dup-key", metadata)
++    again = svc.upsert_rollout("tenant-a", "BETA", "f1", 2000, "dup-key", metadata)
++    assert first is again
++    assert len(svc.all_records()) == 1
++
++
++def test_idempotency_conflict_detected() -> None:
++    svc = CoreService()
++    svc.upsert_rollout("tenant-a", "GA", "f1", 3000, "dup-key")
++    try:
++        svc.upsert_rollout("tenant-a", "GA", "f1", 4000, "dup-key")
++    except IdempotencyConflictError:
++        pass
++    else:
++        raise AssertionError("expected IdempotencyConflictError")
++    assert len(svc.all_records()) == 1
++
++
++def test_evaluate_missing_rollout_raises_not_found() -> None:
++    svc = CoreService()
++    try:
++        svc.evaluate_flag("tenant-a", "CANARY", "f1", "subject-a")
++    except RecordNotFoundError:
++        pass
++    else:
++        raise AssertionError("expected RecordNotFoundError")
++
++
++def test_audit_record_event_redacts_recursively_without_mutation() -> None:
++    logger = AuditLogger()
++    details = {
++        "owner_email": "owner@example.com",
++        "nested": [{"deploy_token": "tok-123"}, {"x": {"WEBHOOK_SECRET": "abc"}}],
++        "safe": "ok",
++    }
++    event = logger.record_event("tenant-a", "created", details)
++    assert details["owner_email"] == "owner@example.com"
++    assert details["nested"][0]["deploy_token"] == "tok-123"
++    assert event.details["owner_email"] == "[REDACTED]"
++    assert event.details["nested"][0]["deploy_token"] == "[REDACTED]"
++    assert event.details["nested"][1]["x"]["WEBHOOK_SECRET"] == "[REDACTED]"
++    assert event.created_at_utc.endswith("Z")
++
++
++def test_build_headers_and_verify_signature_v3() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    payload = {"b": 2, "a": 1}
++    secret = "s3cr3t"
++    headers = delivery.build_headers(payload, secret, 1700000000)
++    assert headers["X-RolloutCtl-Epoch"] == "1700000000"
++    assert headers["X-RolloutCtl-Hmac"].startswith("v3=")
++    assert delivery.verify_signature(payload, secret, headers) is True
++    assert delivery.verify_signature(payload, secret, {"X-RolloutCtl-Epoch": "1700000000", "X-RolloutCtl-Hmac": headers["X-RolloutCtl-Hmac"][3:]}) is False
++
++
++def test_deliver_with_retries_success_after_retryable_failures() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    calls = {"count": 0}
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        calls["count"] += 1
++        if calls["count"] == 1:
++            return 500
++        if calls["count"] == 2:
++            return 429
++        return 204
++
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.test/hook",
++        {"safe": "value"},
++        "secret",
++        transport,
++    )
++    assert result.delivered is True
++    assert result.status == "delivered"
++    assert result.attempts == 3
++    assert result.last_status_code == 204
++    assert result.backoff_seconds == [2, 4]
++    assert delivery.dead_letters == []
++
++
++def test_deliver_non_retryable_4xx_dead_letters_and_redacts_audit() -> None:
++    svc = CoreService()
++    svc.upsert_rollout(
++        "tenant-a",
++        "CANARY",
++        "f1",
++        100,
++        "k-1",
++        {"deploy_token": "payload-token", "owner_email": "owner@example.com"},
++    )
++    logger = AuditLogger()
++    delivery = DeliveryAndExportService(svc.all_records)
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        return 400
++
++    payload = {"deploy_token": "payload-token", "safe": {"owner_email": "owner@example.com"}}
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.test/hook",
++        payload,
++        "top-secret",
++        transport,
++        audit_logger=logger,
++    )
++    assert result.delivered is False
++    assert result.attempts == 1
++    assert result.backoff_seconds == []
++    assert len(delivery.dead_letters) == 1
++    dlq = delivery.dead_letters[0]
++    assert dlq.status == "dead_lettered"
++    assert dlq.payload["deploy_token"] == "[REDACTED]"
++    assert dlq.payload["safe"]["owner_email"] == "[REDACTED]"
++    assert dlq.created_at_utc.endswith("Z")
++
++    events = logger.list_events("tenant-a")
++    assert len(events) == 1
++    assert events[0].action == "delivery_dead_lettered"
++    assert events[0].details["payload"]["deploy_token"] == "[REDACTED]"
++    assert events[0].details["payload"]["safe"]["owner_email"] == "[REDACTED]"
++
++
++def test_deliver_exception_sanitizes_error_message() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    secret = "hook-secret"
++    payload = {"ctl_secret": "ctl-raw", "nested": {"deploy_token": "dep-raw"}}
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        raise RuntimeError("failure secret=hook-secret ctl=ctl-raw dep=dep-raw")
++
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.test/hook",
++        payload,
++        secret,
++        transport,
++    )
++    assert result.delivered is False
++    assert result.attempts == 3
++    assert result.backoff_seconds == [2, 4]
++    dlq = delivery.dead_letters[0]
++    assert "hook-secret" not in dlq.error_message
++    assert "ctl-raw" not in dlq.error_message
++    assert "dep-raw" not in dlq.error_message
++
++
++def test_export_tenant_bundle_isolated_sorted_and_redacted() -> None:
++    svc = CoreService()
++    svc.upsert_rollout("tenant-a", "CANARY", "f1", 1000, "k-a", {"deploy_token": "tok-a"})
++    _ = svc.upsert_rollout("tenant-b", "GA", "f2", 9000, "k-b", {"deploy_token": "tok-b"})
++    svc.upsert_rollout("tenant-a", "CANARY", "f1", 2000, "k-c", {"owner_email": "o@example.com"})
++    delivery = DeliveryAndExportService(svc.all_records)
++
++    bundle = delivery.export_tenant_bundle("tenant-a")
++    assert bundle["schema_version"] == "3"
++    assert bundle["tenant_id"] == "tenant-a"
++    assert bundle["exported_at_utc"].endswith("Z")
++    assert bundle["records"] == sorted(bundle["records"], key=lambda r: (r["created_at_utc"], r["record_id"]))
++    assert all(r["tenant_id"] == "tenant-a" for r in bundle["records"])
++    assert bundle["records"][0]["metadata"].get("deploy_token", "[REDACTED]") == "[REDACTED]"
++    assert bundle["records"][1]["metadata"].get("owner_email", "[REDACTED]") == "[REDACTED]"
++
++
++def test_tenant_validation_across_modules() -> None:
++    svc = CoreService()
++    logger = AuditLogger()
++    delivery = DeliveryAndExportService(svc.all_records)
++    for fn in (
++        lambda: svc.upsert_rollout("", "CANARY", "f1", 1, "k"),
++        lambda: svc.evaluate_flag("", "CANARY", "f1", "u1"),
++        lambda: logger.record_event("", "a", {}),
++        lambda: delivery.deliver_with_retries("", "u", {}, "s", lambda _u, _p, _h: 204),
++        lambda: delivery.export_tenant_bundle(""),
++    ):
++        try:
++            fn()
++        except TenantIsolationError:
++            pass
++        else:
++            raise AssertionError("expected TenantIsolationError")

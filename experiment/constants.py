@@ -14,6 +14,8 @@ SELECTION_SEED = 20261215
 
 TASKS_FILE = REPO_ROOT / "experiment" / "tasks.json"
 SKILL_FILE = REPO_ROOT / "skill" / "SKILL.md"
+SKILL_CAP_PLACEHOLDER = "X%"
+DEFAULT_SKILL_CAP_PERCENT = 50
 TREATMENTS_DIR = REPO_ROOT / "treatments"
 MANIFEST_FILE = TREATMENTS_DIR / "manifest.json"
 CLEANER_LOG_DIR = TREATMENTS_DIR / "cleaner_logs"
@@ -78,6 +80,26 @@ CLEANER_PORT = 18180
 BASE_AGENT_PORT = 18080
 PORT_STRIDE = 10
 EVALUATION_WORKERS = 4
+
+
+def render_skill_text(cap_percent: int = DEFAULT_SKILL_CAP_PERCENT) -> str:
+    """Load ``skill/SKILL.md`` and substitute ``X%`` with the run's cut-cap percentage.
+
+    Args:
+        cap_percent: Maximum percentage of tracked non-code lines permitted to be cut (1..99).
+
+    Returns:
+        Skill Markdown text with every ``X%`` placeholder replaced in memory.
+
+    Raises:
+        ValueError: If ``cap_percent`` is outside ``1..99`` or ``X%`` is missing from ``SKILL_FILE``.
+    """
+    if not isinstance(cap_percent, int) or isinstance(cap_percent, bool) or not (1 <= cap_percent <= 99):
+        raise ValueError(f"cap_percent must be an int in 1..99, got {cap_percent!r}")
+    raw = SKILL_FILE.read_text(encoding="utf-8")
+    if SKILL_CAP_PLACEHOLDER not in raw:
+        raise ValueError(f"Missing {SKILL_CAP_PLACEHOLDER!r} placeholder in {SKILL_FILE}")
+    return raw.replace(SKILL_CAP_PLACEHOLDER, f"{cap_percent}%")
 SETUP_OVERHEAD_MIN = 12
 
 # Wall-clock profiles. Step limits come from your free-tier requests-per-minute (RPM) so every

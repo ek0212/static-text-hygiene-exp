@@ -34,6 +34,7 @@ from experiment.constants import (
     SCHEDULE_FILE,
     SELECTION_SEED,
     SKILL_FILE,
+    render_skill_text,
     TREATMENTS_DIR,
 )
 from experiment.copilot_constants import (
@@ -337,7 +338,7 @@ def clean(
     ensure_not_frozen(manifest)
     task_ids = _parse_task_ids(tasks, profile)
     rows = _load_dataset_map(task_ids)
-    skill_text = SKILL_FILE.read_text(encoding="utf-8")
+    skill_text = render_skill_text(50)
     prompt = CLEANER_PROMPT_TEMPLATE.format(skill_text=skill_text)
     CLEANER_LOG_DIR.mkdir(parents=True, exist_ok=True)
 

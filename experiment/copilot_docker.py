@@ -282,9 +282,12 @@ def build_copilot_exec_command(
     copilot_args: List[str] = [
         "--model",
         model,
-        "--reasoning-effort",
-        reasoning_effort,
     ]
+    if reasoning_effort:
+        copilot_args += [
+            "--reasoning-effort",
+            reasoning_effort,
+        ]
     if autopilot:
         copilot_args += [
             "--autopilot",

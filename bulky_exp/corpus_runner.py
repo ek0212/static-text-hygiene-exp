@@ -42,7 +42,7 @@ from bulky_exp.runner import (
     _strip_pycache_hunks,
     build_image,
 )
-from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE
+from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE, render_skill_text
 from experiment.copilot_constants import (
     CONTAINER_CANARY_PATHS,
     CONTAINER_COPILOT_HOME,
@@ -178,7 +178,7 @@ def _clean_one_project(
     before_lines = before_counts["total_non_code_lines"]
     max_delete_lines = int(before_lines * 0.47)
     min_remaining_lines = before_lines - max_delete_lines
-    skill_text = SKILL_FILE.read_text(encoding="utf-8")
+    skill_text = render_skill_text(50)
 
     retry_feedback = ""
     last_error = ""

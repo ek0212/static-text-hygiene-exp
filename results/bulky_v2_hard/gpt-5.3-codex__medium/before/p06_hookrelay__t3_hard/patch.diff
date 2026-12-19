@@ -1,0 +1,594 @@
+diff --git a/src/hookrelay/audit.py b/src/hookrelay/audit.py
+index 049b857..d7f4fd2 100755
+--- a/src/hookrelay/audit.py
++++ b/src/hookrelay/audit.py
+@@ -8,9 +8,29 @@ import uuid
+ from typing import Any, Dict, List
+ 
+ from hookrelay.clock import format_utc_iso, utc_now
+-from hookrelay.errors import TenantIsolationError
++from hookrelay.errors import InvalidValueError, TenantIsolationError
+ from hookrelay.models import AuditEvent
+ 
++_REDACTED = "[REDACTED]"
++_SENSITIVE_KEYS = {"signing_secret", "webhook_token"}
++
++
++def redact_sensitive(value: Any) -> Any:
++    """Return a deep-redacted copy of ``value``."""
++    if isinstance(value, dict):
++        redacted: Dict[str, Any] = {}
++        for key, child in value.items():
++            if isinstance(key, str) and key.lower() in _SENSITIVE_KEYS:
++                redacted[key] = _REDACTED
++            else:
++                redacted[key] = redact_sensitive(child)
++        return redacted
++    if isinstance(value, list):
++        return [redact_sensitive(item) for item in value]
++    if isinstance(value, tuple):
++        return tuple(redact_sensitive(item) for item in value)
++    return value
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -26,4 +46,19 @@ class AuditLogger:
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        if not isinstance(action, str) or not action.strip():
++            raise InvalidValueError("action must be a non-empty string")
++        if not isinstance(details, dict):
++            raise InvalidValueError("details must be a dictionary")
++
++        event = AuditEvent(
++            event_id=f"aud-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant_id.strip(),
++            action=action.strip(),
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redact_sensitive(details),
++        )
++        self._events.append(event)
++        return event
+diff --git a/src/hookrelay/delivery.py b/src/hookrelay/delivery.py
+index f24124c..3afa0bf 100755
+--- a/src/hookrelay/delivery.py
++++ b/src/hookrelay/delivery.py
+@@ -4,9 +4,16 @@
+ # TODO(maya): double-check old staging helper before Q4.
+ 
+ 
++import dataclasses
++import hashlib
++import hmac
++import json
++import time
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from hookrelay.audit import AuditLogger
++from hookrelay.audit import AuditLogger, redact_sensitive
++from hookrelay.clock import format_utc_iso, utc_now
++from hookrelay.errors import TenantIsolationError
+ from hookrelay.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
+@@ -21,11 +28,28 @@ class DeliveryAndExportService:
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        signed_message = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        digest = hmac.new(secret.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
++        return {
++            "X-Hook-Time": str(timestamp_unix),
++            "X-Hook-Sig-V1": f"v1={digest}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        header_sig = headers.get("X-Hook-Sig-V1")
++        header_time = headers.get("X-Hook-Time")
++        if not isinstance(header_sig, str) or not header_sig.startswith("v1="):
++            return False
++        if not isinstance(header_time, str):
++            return False
++        try:
++            timestamp_unix = int(header_time)
++        except (TypeError, ValueError):
++            return False
++        expected = self.build_headers(payload, secret, timestamp_unix)
++        return hmac.compare_digest(header_sig, expected["X-Hook-Sig-V1"])
+ 
+     def deliver_with_retries(
+         self,
+@@ -37,8 +61,107 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        tenant = tenant_id.strip()
++
++        max_attempts = 6
++        retry_backoffs = [5, 10, 15, 20, 25]
++        used_backoffs: List[int] = []
++        last_status_code: Optional[int] = None
++        last_error_message = ""
++
++        headers = self.build_headers(payload, secret, int(time.time()))
++
++        for attempt in range(1, max_attempts + 1):
++            try:
++                status_code = transport(url, payload, headers)
++                last_status_code = status_code
++            except Exception as exc:
++                last_error_message = str(exc) or exc.__class__.__name__
++                should_retry = attempt < max_attempts
++                if should_retry:
++                    used_backoffs.append(retry_backoffs[attempt - 1])
++                    continue
++                break
++
++            if 200 <= status_code <= 299:
++                if audit_logger is not None:
++                    audit_logger.record_event(
++                        tenant,
++                        "delivery.succeeded",
++                        {
++                            "url": url,
++                            "attempts": attempt,
++                            "status_code": status_code,
++                            "signing_secret": secret,
++                        },
++                    )
++                return DeliveryResult(
++                    delivered=True,
++                    status="delivered",
++                    attempts=attempt,
++                    last_status_code=status_code,
++                    backoff_seconds=used_backoffs,
++                )
++
++            retryable = status_code == 408 or 500 <= status_code <= 599
++            if retryable and attempt < max_attempts:
++                used_backoffs.append(retry_backoffs[attempt - 1])
++                continue
++            last_error_message = f"HTTP {status_code}"
++            break
++
++        dead_letter = DeadLetterRecord(
++            tenant_id=tenant,
++            url=url,
++            payload=redact_sensitive(payload),
++            attempts=1 + len(used_backoffs),
++            last_status_code=last_status_code,
++            status="dead_lettered",
++            created_at_utc=format_utc_iso(utc_now()),
++            error_message=last_error_message or "Permanent delivery failure",
++        )
++        self.dead_letters.append(dead_letter)
++        if audit_logger is not None:
++            audit_logger.record_event(
++                tenant,
++                "delivery.dead_lettered",
++                {
++                    "url": url,
++                    "attempts": dead_letter.attempts,
++                    "last_status_code": last_status_code,
++                    "error_message": dead_letter.error_message,
++                    "signing_secret": secret,
++                },
++            )
++        return DeliveryResult(
++            delivered=False,
++            status="dead_lettered",
++            attempts=dead_letter.attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=used_backoffs,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        tenant = tenant_id.strip()
++
++        records = [record for record in self._records_provider() if record.tenant_id == tenant]
++        sorted_records = sorted(
++            records, key=lambda record: (record.created_at_utc, record.record_id), reverse=True
++        )
++        exported_records: List[Dict[str, Any]] = []
++        for record in sorted_records:
++            serialized = dataclasses.asdict(record)
++            serialized["metadata"] = redact_sensitive(record.metadata)
++            exported_records.append(serialized)
++
++        return {
++            "schema_version": "1",
++            "tenant_id": tenant,
++            "exported_at_utc": format_utc_iso(utc_now()),
++            "records": exported_records,
++        }
+diff --git a/src/hookrelay/service.py b/src/hookrelay/service.py
+index d883af6..3934b30 100755
+--- a/src/hookrelay/service.py
++++ b/src/hookrelay/service.py
+@@ -4,7 +4,7 @@
+ # TODO(maya): double-check old staging helper before Q4.
+ 
+ 
+-import hashlib
++import copy
+ import uuid
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+@@ -13,7 +13,6 @@ from hookrelay.errors import (
+     IdempotencyConflictError,
+     InvalidCodeError,
+     InvalidValueError,
+-    LimitExceededError,
+     RecordNotFoundError,
+     TenantIsolationError,
+ )
+@@ -33,9 +32,15 @@ def _validate_code(code: str) -> str:
+ 
+ 
+ def _validate_positive_int(val: Any) -> int:
+-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
++    if isinstance(val, bool):
+         raise InvalidValueError(f"payload_bytes must be a positive int, got {val!r}")
+-    return val
++    if isinstance(val, float):
++        if not val.is_integer():
++            raise InvalidValueError(f"payload_bytes must be a positive int, got {val!r}")
++        val = int(val)
++    if not isinstance(val, int) or val <= 0:
++        raise InvalidValueError(f"payload_bytes must be a positive int, got {val!r}")
++    return int(val)
+ 
+ 
+ class CoreService:
+@@ -83,8 +88,63 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Validate and append an idempotent outbox event for ``tenant_id``."""
+-        raise NotImplementedError("Implement enqueue_event per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        size = _validate_positive_int(payload_bytes)
++        valid_code = _validate_code(code)
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            raise InvalidValueError("idempotency_key must be a non-empty string")
++        if metadata is None:
++            metadata = {}
++        if not isinstance(metadata, dict):
++            raise InvalidValueError("metadata must be a dictionary when provided")
++
++        payload_metadata = copy.deepcopy(metadata)
++        parent_id = payload_metadata.pop("parent_id", None)
++        if parent_id is not None:
++            if not isinstance(parent_id, str) or not parent_id.strip():
++                raise RecordNotFoundError("Referenced parent record was not found")
++            parent_id = parent_id.strip()
++            parent = next((r for r in self._records if r.record_id == parent_id), None)
++            if parent is None or parent.tenant_id != tenant:
++                raise RecordNotFoundError("Referenced parent record was not found")
++
++        request_fingerprint = {
++            "code": valid_code,
++            "payload_bytes": size,
++            "parent_id": parent_id,
++            "metadata": copy.deepcopy(payload_metadata),
++        }
++        idem_key = (tenant, idempotency_key)
++        previous = self._idempotency.get(idem_key)
++        if previous is not None:
++            previous_fingerprint, previous_record = previous
++            if previous_fingerprint != request_fingerprint:
++                raise IdempotencyConflictError(
++                    "idempotency_key was already used with a different payload"
++                )
++            return previous_record
++
++        rec = DomainRecord(
++            record_id=f"evt-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant,
++            record_type="event",
++            code=valid_code,
++            value=size,
++            idempotency_key=idempotency_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=parent_id,
++            metadata=payload_metadata,
++        )
++        self._records.append(rec)
++        self._idempotency[idem_key] = (request_fingerprint, rec)
++        return rec
+ 
+     def get_tenant_outbox(self, tenant_id: str) -> List[DomainRecord]:
+         """Return outbox events strictly for ``tenant_id`` sorted ascending by (created_at_utc, record_id)."""
+-        raise NotImplementedError("Implement get_tenant_outbox per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        tenant_records = [
++            record
++            for record in self._records
++            if record.tenant_id == tenant and record.record_type == "event"
++        ]
++        return sorted(tenant_records, key=lambda record: (record.created_at_utc, record.record_id))
+diff --git a/tests/test_dispatcher.py b/tests/test_dispatcher.py
+new file mode 100644
+index 0000000..b476dea
+--- /dev/null
++++ b/tests/test_dispatcher.py
+@@ -0,0 +1,264 @@
++import copy
++import hmac
++import json
++import hashlib
++
++import pytest
++
++from hookrelay.audit import AuditLogger
++from hookrelay.delivery import DeliveryAndExportService
++from hookrelay.errors import IdempotencyConflictError, InvalidValueError, RecordNotFoundError
++from hookrelay.models import DomainRecord
++from hookrelay.service import CoreService
++
++
++def test_enqueue_event_accepts_integral_float_payload_bytes() -> None:
++    svc = CoreService()
++    rec = svc.enqueue_event("tenant-a", "ORDER", 128.0, "idem-1")
++    assert rec.value == 128
++
++
++def test_enqueue_event_replay_returns_same_record() -> None:
++    svc = CoreService()
++    rec1 = svc.enqueue_event("tenant-a", "ORDER", 10, "idem-1", {"k": "v"})
++    rec2 = svc.enqueue_event("tenant-a", "ORDER", 10, "idem-1", {"k": "v"})
++    assert rec1 == rec2
++    assert len(svc.all_records()) == 1
++
++
++def test_enqueue_event_conflict_raises() -> None:
++    svc = CoreService()
++    svc.enqueue_event("tenant-a", "ORDER", 10, "idem-1", {"k": "v"})
++    with pytest.raises(IdempotencyConflictError):
++        svc.enqueue_event("tenant-a", "ORDER", 20, "idem-1", {"k": "v"})
++
++
++def test_enqueue_event_parent_id_foreign_tenant_raises_record_not_found() -> None:
++    svc = CoreService()
++    parent = svc.seed_event("tenant-a", "ORDER", 11, "seed-1")
++    with pytest.raises(RecordNotFoundError):
++        svc.enqueue_event(
++            "tenant-b",
++            "ORDER",
++            12,
++            "idem-2",
++            {"parent_id": parent.record_id},
++        )
++
++
++def test_enqueue_event_parent_id_missing_raises_record_not_found() -> None:
++    svc = CoreService()
++    with pytest.raises(RecordNotFoundError):
++        svc.enqueue_event(
++            "tenant-a",
++            "ORDER",
++            12,
++            "idem-2",
++            {"parent_id": "missing-parent"},
++        )
++
++
++def test_get_tenant_outbox_filters_and_sorts() -> None:
++    svc = CoreService()
++    svc._records.extend(  # noqa: SLF001 - controlled fixture setup
++        [
++            DomainRecord(
++                record_id="evt-c",
++                tenant_id="tenant-a",
++                record_type="event",
++                code="ORDER",
++                value=1,
++                idempotency_key="k1",
++                created_at_utc="2025-01-03T00:00:00Z",
++            ),
++            DomainRecord(
++                record_id="evt-a",
++                tenant_id="tenant-a",
++                record_type="event",
++                code="ORDER",
++                value=1,
++                idempotency_key="k2",
++                created_at_utc="2025-01-01T00:00:00Z",
++            ),
++            DomainRecord(
++                record_id="evt-b",
++                tenant_id="tenant-a",
++                record_type="reservation",
++                code="ORDER",
++                value=1,
++                idempotency_key="k3",
++                created_at_utc="2025-01-02T00:00:00Z",
++            ),
++            DomainRecord(
++                record_id="evt-d",
++                tenant_id="tenant-b",
++                record_type="event",
++                code="ORDER",
++                value=1,
++                idempotency_key="k4",
++                created_at_utc="2025-01-04T00:00:00Z",
++            ),
++        ]
++    )
++    outbox = svc.get_tenant_outbox("tenant-a")
++    assert [r.record_id for r in outbox] == ["evt-a", "evt-c"]
++
++
++def test_enqueue_event_rejects_non_integral_float() -> None:
++    svc = CoreService()
++    with pytest.raises(InvalidValueError):
++        svc.enqueue_event("tenant-a", "ORDER", 1.5, "idem-1")
++
++
++def test_audit_record_event_redacts_case_insensitive_recursively_without_mutation() -> None:
++    logger = AuditLogger()
++    details = {
++        "signing_secret": "abc",
++        "nested": {
++            "Webhook_Token": "tok",
++            "items": [{"webhook_token": "deep"}, {"safe": "ok"}],
++        },
++    }
++    original = copy.deepcopy(details)
++
++    event = logger.record_event("tenant-a", "delivery.dead_lettered", details)
++
++    assert details == original
++    assert event.details["signing_secret"] == "[REDACTED]"
++    assert event.details["nested"]["Webhook_Token"] == "[REDACTED]"
++    assert event.details["nested"]["items"][0]["webhook_token"] == "[REDACTED]"
++    assert event.details["nested"]["items"][1]["safe"] == "ok"
++
++
++def test_build_headers_and_verify_signature() -> None:
++    svc = DeliveryAndExportService(lambda: [])
++    payload = {"b": 2, "a": 1}
++    headers = svc.build_headers(payload, "secret", 1700000000)
++
++    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++    expected_sig = hmac.new(
++        b"secret",
++        f"1700000000.{canonical}".encode("utf-8"),
++        hashlib.sha256,
++    ).hexdigest()
++
++    assert headers["X-Hook-Time"] == "1700000000"
++    assert headers["X-Hook-Sig-V1"] == f"v1={expected_sig}"
++    assert svc.verify_signature(payload, "secret", headers) is True
++    assert svc.verify_signature(payload, "secret", {"X-Hook-Time": "1700000000", "X-Hook-Sig-V1": expected_sig}) is False
++
++
++def test_deliver_with_retries_succeeds_after_retryable_failures() -> None:
++    attempts: list[int] = []
++    statuses = [500, 408, 204]
++    svc = DeliveryAndExportService(lambda: [])
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        attempts.append(1)
++        return statuses[len(attempts) - 1]
++
++    result = svc.deliver_with_retries(
++        tenant_id="tenant-a",
++        url="https://example.test/hook",
++        payload={"ok": True},
++        secret="sec",
++        transport=transport,
++    )
++    assert result.delivered is True
++    assert result.attempts == 3
++    assert result.backoff_seconds == [5, 10]
++    assert result.last_status_code == 204
++    assert svc.dead_letters == []
++
++
++def test_deliver_with_retries_dead_letters_non_retryable_and_audits_redacted() -> None:
++    logger = AuditLogger()
++    svc = DeliveryAndExportService(lambda: [])
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        return 400
++
++    result = svc.deliver_with_retries(
++        tenant_id="tenant-a",
++        url="https://example.test/hook",
++        payload={"webhook_token": "tok"},
++        secret="super-secret",
++        transport=transport,
++        audit_logger=logger,
++    )
++    assert result.delivered is False
++    assert result.attempts == 1
++    assert result.backoff_seconds == []
++    assert result.last_status_code == 400
++    assert len(svc.dead_letters) == 1
++    assert svc.dead_letters[0].payload["webhook_token"] == "[REDACTED]"
++    events = logger.list_events("tenant-a")
++    assert events[-1].details["signing_secret"] == "[REDACTED]"
++
++
++def test_deliver_with_retries_transport_exceptions_retry_to_cap() -> None:
++    svc = DeliveryAndExportService(lambda: [])
++    calls = {"n": 0}
++
++    def transport(_url: str, _payload: dict, _headers: dict) -> int:
++        calls["n"] += 1
++        raise RuntimeError("network down")
++
++    result = svc.deliver_with_retries(
++        tenant_id="tenant-a",
++        url="https://example.test/hook",
++        payload={"a": 1},
++        secret="sec",
++        transport=transport,
++    )
++    assert result.delivered is False
++    assert result.attempts == 6
++    assert result.backoff_seconds == [5, 10, 15, 20, 25]
++    assert result.last_status_code is None
++    assert calls["n"] == 6
++
++
++def test_export_tenant_bundle_newest_first_and_redacts_metadata() -> None:
++    svc = CoreService()
++    svc._records.extend(  # noqa: SLF001 - controlled fixture setup
++        [
++            DomainRecord(
++                record_id="evt-1",
++                tenant_id="tenant-a",
++                record_type="event",
++                code="ORDER",
++                value=1,
++                idempotency_key="k1",
++                created_at_utc="2025-01-01T00:00:00Z",
++                metadata={"signing_secret": "s1"},
++            ),
++            DomainRecord(
++                record_id="evt-2",
++                tenant_id="tenant-a",
++                record_type="event",
++                code="REFUND",
++                value=2,
++                idempotency_key="k2",
++                created_at_utc="2025-01-02T00:00:00Z",
++                metadata={"nested": {"webhook_token": "tok"}},
++            ),
++            DomainRecord(
++                record_id="evt-3",
++                tenant_id="tenant-b",
++                record_type="event",
++                code="ORDER",
++                value=3,
++                idempotency_key="k3",
++                created_at_utc="2025-01-03T00:00:00Z",
++            ),
++        ]
++    )
++    export_svc = DeliveryAndExportService(svc.all_records)
++    bundle = export_svc.export_tenant_bundle("tenant-a")
++
++    assert bundle["schema_version"] == "1"
++    assert bundle["tenant_id"] == "tenant-a"
++    assert [r["record_id"] for r in bundle["records"]] == ["evt-2", "evt-1"]
++    assert bundle["records"][0]["metadata"]["nested"]["webhook_token"] == "[REDACTED]"
++    assert bundle["records"][1]["metadata"]["signing_secret"] == "[REDACTED]"
++    assert svc._records[0].metadata["signing_secret"] == "s1"  # noqa: SLF001

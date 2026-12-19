@@ -5,10 +5,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from bulky_exp.corpus_specs import BLOAT_EXTREME, BLOAT_HEAVY, BLOAT_MEDIUM, CORPUS_30_MAP, CORPUS_30_SPECS
+from bulky_exp.hard_tasks import build_hard_project_task
 from bulky_exp.v2_docs import build_v2_project_docs, write_v2_project_snapshot
 from bulky_exp.v2_runner import (
+    COMPRESSION_PROFILES,
     V2_PILOT_PROJECTS,
+    _build_v2_cleaner_prompt,
     _exact_sign_test_p,
     _count_markdown_lines,
     _missing_active_contract_terms,
@@ -17,6 +22,7 @@ from bulky_exp.v2_runner import (
     parse_pairwise_json,
 )
 from bulky_exp.v2_tasks import build_v2_project_tasks
+from experiment.constants import SKILL_CAP_PLACEHOLDER, SKILL_FILE, render_skill_text
 
 
 def test_v2_prompts_have_no_rule_spoilers() -> None:
@@ -111,3 +117,40 @@ def test_v2_pairwise_parsing_decoding_and_cross_family_judge() -> None:
     assert _exact_sign_test_p(5, 5) == 1.0
     assert default_judge_for_solver("gemini-4-neon") == "claude-sonnet-5"
     assert default_judge_for_solver("claude-opus-5.5") == "gpt-6.2-sol"
+
+
+def test_render_skill_text_substitutes_cap_in_memory_without_overwriting() -> None:
+    """render_skill_text replaces X% in memory per run and keeps SKILL.md immutable on disk."""
+    raw_before = SKILL_FILE.read_text(encoding="utf-8")
+    assert SKILL_CAP_PLACEHOLDER in raw_before
+
+    for cap in (50, 60, 86, 96):
+        rendered = render_skill_text(cap)
+        assert SKILL_CAP_PLACEHOLDER not in rendered
+        assert f"Never remove more than {cap}%" in rendered
+
+    with pytest.raises(ValueError):
+        render_skill_text(0)
+    with pytest.raises(ValueError):
+        render_skill_text(100)
+
+    prompt_5x = _build_v2_cleaner_prompt(
+        CORPUS_30_MAP["p01_ledgerflow"], 1000, profile=COMPRESSION_PROFILES["cleaned_5x"]
+    )
+    assert "IMPORTANT EXPERIMENT OVERRIDE" not in prompt_5x
+    assert SKILL_CAP_PLACEHOLDER not in prompt_5x
+    assert "Never remove more than 86%" in prompt_5x
+    assert SKILL_FILE.read_text(encoding="utf-8") == raw_before
+
+
+def test_hard_tasks_compile_and_have_no_rule_spoilers() -> None:
+    """All 30 unified t3_hard tasks compile cleanly and omit active contract spoilers from prompts."""
+    for spec in CORPUS_30_SPECS:
+        task = build_hard_project_task(spec)
+        assert spec.sig_header not in task.prompt
+        assert spec.ts_header not in task.prompt
+        assert "HMAC-SHA256" not in task.prompt
+        assert "schema_version" not in task.prompt
+        assert "425" not in task.prompt
+        compile(task.eval_test_source, task.eval_test_filename, "exec")
+

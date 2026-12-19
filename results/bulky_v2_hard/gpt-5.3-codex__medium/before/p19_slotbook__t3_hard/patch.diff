@@ -1,0 +1,639 @@
+diff --git a/src/slotbook/audit.py b/src/slotbook/audit.py
+index b9951bb..0c6debe 100755
+--- a/src/slotbook/audit.py
++++ b/src/slotbook/audit.py
+@@ -32,9 +32,26 @@ import uuid
+ from typing import Any, Dict, List
+ 
+ from slotbook.clock import format_utc_iso, utc_now
+-from slotbook.errors import TenantIsolationError
++from slotbook.errors import InvalidValueError, TenantIsolationError
+ from slotbook.models import AuditEvent
+ 
++SENSITIVE_KEYS = frozenset({"booking_secret", "patient_email"})
++
++
++def redact_sensitive(value: Any) -> Any:
++    """Recursively redact sensitive keys in dictionaries/lists."""
++    if isinstance(value, dict):
++        redacted: Dict[str, Any] = {}
++        for key, item in value.items():
++            if key in SENSITIVE_KEYS:
++                redacted[key] = "[REDACTED]"
++            else:
++                redacted[key] = redact_sensitive(item)
++        return redacted
++    if isinstance(value, list):
++        return [redact_sensitive(item) for item in value]
++    return value
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -50,4 +67,19 @@ class AuditLogger:
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        if not isinstance(action, str) or not action.strip():
++            raise InvalidValueError("action must be a non-empty string")
++        if not isinstance(details, dict):
++            raise InvalidValueError("details must be a dictionary")
++
++        event = AuditEvent(
++            event_id=str(uuid.uuid4()),
++            tenant_id=tenant_id.strip(),
++            action=action.strip(),
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redact_sensitive(details),
++        )
++        self._events.append(event)
++        return event
+diff --git a/src/slotbook/delivery.py b/src/slotbook/delivery.py
+index 943f72a..93148f3 100755
+--- a/src/slotbook/delivery.py
++++ b/src/slotbook/delivery.py
+@@ -28,9 +28,14 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
++import hashlib
++import hmac
++import json
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from slotbook.audit import AuditLogger
++from slotbook.audit import AuditLogger, redact_sensitive
++from slotbook.clock import format_utc_iso, utc_now
++from slotbook.errors import TenantIsolationError
+ from slotbook.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
+@@ -42,14 +47,36 @@ class DeliveryAndExportService:
+     def __init__(self, records_provider: Callable[[], List[DomainRecord]]) -> None:
+         self._records_provider = records_provider
+         self.dead_letters: List[DeadLetterRecord] = []
++        self._retry_backoff_seconds = [5, 10, 15, 20, 25]
++
++    @staticmethod
++    def _canonical_json(payload: Dict[str, Any]) -> str:
++        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        canonical_json = self._canonical_json(payload)
++        signing_input = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        digest = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
++        return {
++            "X-Slot-Time": str(timestamp_unix),
++            "X-Slot-Sig-V1": f"v1={digest}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        timestamp_raw = headers.get("X-Slot-Time")
++        received_sig = headers.get("X-Slot-Sig-V1")
++        if timestamp_raw is None or received_sig is None:
++            return False
++        try:
++            timestamp_unix = int(timestamp_raw)
++        except (TypeError, ValueError):
++            return False
++        expected_sig = self.build_headers(payload=payload, secret=secret, timestamp_unix=timestamp_unix)[
++            "X-Slot-Sig-V1"
++        ]
++        return hmac.compare_digest(received_sig, expected_sig)
+ 
+     def deliver_with_retries(
+         self,
+@@ -61,8 +88,109 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        normalized_tenant = tenant_id.strip()
++        used_backoff_seconds: List[int] = []
++        attempts = 0
++        last_status_code: Optional[int] = None
++        last_error_message = ""
++
++        for attempt in range(1, len(self._retry_backoff_seconds) + 2):
++            attempts = attempt
++            timestamp_unix = int(utc_now().timestamp())
++            headers = self.build_headers(payload=payload, secret=secret, timestamp_unix=timestamp_unix)
++            try:
++                status_code = transport(url, payload, headers)
++                last_status_code = status_code
++                if 200 <= status_code < 300:
++                    if audit_logger is not None:
++                        audit_logger.record_event(
++                            normalized_tenant,
++                            "delivery_succeeded",
++                            {
++                                "url": url,
++                                "attempts": attempts,
++                                "status_code": status_code,
++                                "payload": payload,
++                            },
++                        )
++                    return DeliveryResult(
++                        delivered=True,
++                        status="delivered",
++                        attempts=attempts,
++                        last_status_code=last_status_code,
++                        backoff_seconds=used_backoff_seconds,
++                    )
++
++                retryable = status_code == 408 or 500 <= status_code <= 599
++                if retryable and attempt <= len(self._retry_backoff_seconds):
++                    used_backoff_seconds.append(self._retry_backoff_seconds[attempt - 1])
++                    continue
++                last_error_message = f"non-retryable status code: {status_code}"
++                break
++            except Exception as exc:
++                last_error_message = f"transport error: {exc}"
++                if attempt <= len(self._retry_backoff_seconds):
++                    used_backoff_seconds.append(self._retry_backoff_seconds[attempt - 1])
++                    continue
++                break
++
++        dead_letter = DeadLetterRecord(
++            tenant_id=normalized_tenant,
++            url=url,
++            payload=payload,
++            attempts=attempts,
++            last_status_code=last_status_code,
++            status="dead-lettered",
++            created_at_utc=format_utc_iso(utc_now()),
++            error_message=last_error_message or "delivery failed after retry policy exhausted",
++        )
++        self.dead_letters.append(dead_letter)
++        if audit_logger is not None:
++            audit_logger.record_event(
++                normalized_tenant,
++                "delivery_failed",
++                {
++                    "url": url,
++                    "attempts": attempts,
++                    "status_code": last_status_code,
++                    "backoff_seconds": used_backoff_seconds,
++                    "payload": payload,
++                    "error_message": dead_letter.error_message,
++                },
++            )
++        return DeliveryResult(
++            delivered=False,
++            status="dead-lettered",
++            attempts=attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=used_backoff_seconds,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        normalized_tenant = tenant_id.strip()
++        tenant_records = [r for r in self._records_provider() if r.tenant_id == normalized_tenant]
++        tenant_records.sort(key=lambda r: r.created_at_utc, reverse=True)
++
++        return {
++            "schema_version": "1",
++            "tenant_id": normalized_tenant,
++            "records": [
++                {
++                    "record_id": record.record_id,
++                    "tenant_id": record.tenant_id,
++                    "record_type": record.record_type,
++                    "code": record.code,
++                    "value": record.value,
++                    "idempotency_key": record.idempotency_key,
++                    "created_at_utc": record.created_at_utc,
++                    "parent_id": record.parent_id,
++                    "metadata": redact_sensitive(record.metadata),
++                }
++                for record in tenant_records
++            ],
++        }
+diff --git a/src/slotbook/service.py b/src/slotbook/service.py
+index 58215ae..79c5c74 100755
+--- a/src/slotbook/service.py
++++ b/src/slotbook/service.py
+@@ -28,7 +28,6 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
+-import hashlib
+ import uuid
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+@@ -57,9 +56,15 @@ def _validate_code(code: str) -> str:
+ 
+ 
+ def _validate_positive_int(val: Any) -> int:
+-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
++    if isinstance(val, bool):
+         raise InvalidValueError(f"slots must be a positive int, got {val!r}")
+-    return val
++    if isinstance(val, float):
++        if not val.is_integer():
++            raise InvalidValueError(f"slots must be a positive int, got {val!r}")
++        val = int(val)
++    if not isinstance(val, int) or val <= 0:
++        raise InvalidValueError(f"slots must be a positive int, got {val!r}")
++    return int(val)
+ 
+ 
+ class CoreService:
+@@ -96,7 +101,50 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Reserve integer units against tenant capacity with idempotency conflict detection."""
+-        raise NotImplementedError("Implement reserve per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        requested_slots = _validate_positive_int(slots)
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            raise InvalidValueError("idempotency_key must be a non-empty string")
++        normalized_key = idempotency_key.strip()
++        normalized_metadata = dict(metadata or {})
++
++        payload = {
++            "operation": "reserve",
++            "tenant_id": tenant,
++            "code": valid_code,
++            "slots": requested_slots,
++            "metadata": normalized_metadata,
++        }
++        idem_key = (tenant, normalized_key)
++        existing = self._idempotency.get(idem_key)
++        if existing is not None:
++            existing_payload, existing_record = existing
++            if existing_payload != payload:
++                raise IdempotencyConflictError(
++                    f"idempotency_key={normalized_key!r} already used for different payload"
++                )
++            return existing_record
++
++        if requested_slots > self.available_capacity(tenant, valid_code):
++            raise LimitExceededError(
++                f"insufficient capacity for tenant={tenant!r} code={valid_code!r}: "
++                f"requested={requested_slots}"
++            )
++
++        record = DomainRecord(
++            record_id=str(uuid.uuid4()),
++            tenant_id=tenant,
++            record_type="reservation",
++            code=valid_code,
++            value=requested_slots,
++            idempotency_key=normalized_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            metadata=normalized_metadata,
++        )
++        self._records.append(record)
++        self._idempotency[idem_key] = (payload, record)
++        return record
+ 
+     def release_reservation(
+         self,
+@@ -107,8 +155,84 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Append a compensating release record without mutating the parent reservation."""
+-        raise NotImplementedError("Implement release_reservation per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        requested_slots = _validate_positive_int(slots)
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            raise InvalidValueError("idempotency_key must be a non-empty string")
++        normalized_key = idempotency_key.strip()
++        if not isinstance(parent_id, str) or not parent_id.strip():
++            raise RecordNotFoundError("parent record not found")
++        normalized_parent_id = parent_id.strip()
++        normalized_metadata = dict(metadata or {})
++
++        parent_record: Optional[DomainRecord] = None
++        for record in self._records:
++            if record.record_id == normalized_parent_id:
++                parent_record = record
++                break
++
++        if parent_record is None or parent_record.tenant_id != tenant or parent_record.record_type != "reservation":
++            raise RecordNotFoundError("parent reservation not found")
++
++        payload = {
++            "operation": "release",
++            "tenant_id": tenant,
++            "parent_id": parent_record.record_id,
++            "slots": requested_slots,
++            "metadata": normalized_metadata,
++        }
++        idem_key = (tenant, normalized_key)
++        existing = self._idempotency.get(idem_key)
++        if existing is not None:
++            existing_payload, existing_record = existing
++            if existing_payload != payload:
++                raise IdempotencyConflictError(
++                    f"idempotency_key={normalized_key!r} already used for different payload"
++                )
++            return existing_record
++
++        already_released = sum(
++            record.value
++            for record in self._records
++            if record.record_type == "release"
++            and record.tenant_id == tenant
++            and record.parent_id == parent_record.record_id
++        )
++        remaining_releasable = parent_record.value - already_released
++        if requested_slots > remaining_releasable:
++            raise LimitExceededError(
++                f"release exceeds remaining reservation balance: requested={requested_slots} "
++                f"remaining={remaining_releasable}"
++            )
++
++        record = DomainRecord(
++            record_id=str(uuid.uuid4()),
++            tenant_id=tenant,
++            record_type="release",
++            code=parent_record.code,
++            value=requested_slots,
++            idempotency_key=normalized_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=parent_record.record_id,
++            metadata=normalized_metadata,
++        )
++        self._records.append(record)
++        self._idempotency[idem_key] = (payload, record)
++        return record
+ 
+     def available_capacity(self, tenant_id: str, code: str) -> int:
+         """Return remaining integer capacity for ``(tenant_id, code)``."""
+-        raise NotImplementedError("Implement available_capacity per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        capacity = self.get_capacity(tenant, valid_code)
++        reserved_total = sum(
++            record.value
++            for record in self._records
++            if record.tenant_id == tenant and record.code == valid_code and record.record_type == "reservation"
++        )
++        released_total = sum(
++            record.value
++            for record in self._records
++            if record.tenant_id == tenant and record.code == valid_code and record.record_type == "release"
++        )
++        return capacity - (reserved_total - released_total)
+diff --git a/tests/test_slotbook_services.py b/tests/test_slotbook_services.py
+new file mode 100644
+index 0000000..2fcf4d6
+--- /dev/null
++++ b/tests/test_slotbook_services.py
+@@ -0,0 +1,240 @@
++from slotbook.audit import AuditLogger
++from slotbook.delivery import DeliveryAndExportService
++from slotbook.errors import IdempotencyConflictError, InvalidValueError, LimitExceededError, RecordNotFoundError
++from slotbook.models import DomainRecord
++from slotbook.service import CoreService
++
++
++def test_reserve_release_and_capacity_with_float_slots() -> None:
++    svc = CoreService(default_capacity=10)
++    reservation = svc.reserve("tenant-a", "CLINIC", 4.0, "idem-r1", {"note": "from-csv"})
++    assert reservation.record_type == "reservation"
++    assert reservation.value == 4
++    assert svc.available_capacity("tenant-a", "CLINIC") == 6
++
++    release = svc.release_reservation("tenant-a", reservation.record_id, 2, "idem-rel1")
++    assert release.record_type == "release"
++    assert release.parent_id == reservation.record_id
++    assert svc.available_capacity("tenant-a", "CLINIC") == 8
++
++
++def test_reserve_idempotency_replay_and_conflict() -> None:
++    svc = CoreService(default_capacity=10)
++    first = svc.reserve("tenant-a", "LAB", 3, "idem-1", {"source": "api"})
++    replay = svc.reserve("tenant-a", "LAB", 3, "idem-1", {"source": "api"})
++    assert replay.record_id == first.record_id
++
++    try:
++        svc.reserve("tenant-a", "LAB", 4, "idem-1", {"source": "api"})
++    except IdempotencyConflictError:
++        pass
++    else:
++        raise AssertionError("Expected idempotency conflict for changed payload")
++
++
++def test_reserve_rejects_non_integral_float() -> None:
++    svc = CoreService()
++    try:
++        svc.reserve("tenant-a", "TELE", 1.5, "idem-float")
++    except InvalidValueError:
++        pass
++    else:
++        raise AssertionError("Expected InvalidValueError for non-integral float slots")
++
++
++def test_release_missing_or_foreign_parent_uses_record_not_found() -> None:
++    svc = CoreService()
++    reservation = svc.reserve("tenant-a", "CLINIC", 2, "idem-parent")
++    try:
++        svc.release_reservation("tenant-a", "missing-id", 1, "idem-rel-missing")
++    except RecordNotFoundError:
++        pass
++    else:
++        raise AssertionError("Expected RecordNotFoundError for unknown parent id")
++
++    try:
++        svc.release_reservation("tenant-b", reservation.record_id, 1, "idem-rel-foreign")
++    except RecordNotFoundError:
++        pass
++    else:
++        raise AssertionError("Expected RecordNotFoundError for foreign-tenant parent id")
++
++
++def test_release_idempotency_checked_before_remaining_balance() -> None:
++    svc = CoreService(default_capacity=5)
++    reservation = svc.reserve("tenant-a", "LAB", 2, "idem-parent-2")
++    first_release = svc.release_reservation("tenant-a", reservation.record_id, 2, "idem-rel-1")
++    replay = svc.release_reservation("tenant-a", reservation.record_id, 2, "idem-rel-1")
++    assert replay.record_id == first_release.record_id
++
++    try:
++        svc.release_reservation("tenant-a", reservation.record_id, 1, "idem-rel-over")
++    except LimitExceededError:
++        pass
++    else:
++        raise AssertionError("Expected LimitExceededError for over-release")
++
++
++def test_audit_logger_redacts_nested_sensitive_details() -> None:
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "reservation_created",
++        {
++            "booking_secret": "secret-123",
++            "nested": {"patient_email": "p@example.com", "safe": "ok"},
++            "list_data": [{"patient_email": "another@example.com"}, {"booking_secret": "x"}],
++        },
++    )
++    assert event.details["booking_secret"] == "[REDACTED]"
++    assert event.details["nested"]["patient_email"] == "[REDACTED]"
++    assert event.details["nested"]["safe"] == "ok"
++    assert event.details["list_data"][0]["patient_email"] == "[REDACTED]"
++    assert event.details["list_data"][1]["booking_secret"] == "[REDACTED]"
++
++
++def test_delivery_signing_and_verification() -> None:
++    delivery = DeliveryAndExportService(records_provider=lambda: [])
++    payload = {"b": 2, "a": 1}
++    headers = delivery.build_headers(payload, "shared-secret", 1710000000)
++    assert headers["X-Slot-Time"] == "1710000000"
++    assert headers["X-Slot-Sig-V1"].startswith("v1=")
++    assert delivery.verify_signature(payload, "shared-secret", headers) is True
++    assert delivery.verify_signature(payload, "wrong-secret", headers) is False
++
++    tampered_headers = dict(headers)
++    tampered_headers["X-Slot-Sig-V1"] = "v1=deadbeef"
++    assert delivery.verify_signature(payload, "shared-secret", tampered_headers) is False
++
++
++def test_deliver_with_retries_success_after_retry_and_audit_redaction() -> None:
++    svc = CoreService()
++    delivery = DeliveryAndExportService(records_provider=svc.all_records)
++    logger = AuditLogger()
++    calls = {"count": 0}
++    captured_headers = []
++
++    def transport(url: str, payload: dict, headers: dict) -> int:
++        del url, payload
++        calls["count"] += 1
++        captured_headers.append(headers)
++        if calls["count"] == 1:
++            return 500
++        return 202
++
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.com/webhook",
++        {"patient_email": "p@example.com", "booking_secret": "abc"},
++        "shared-secret",
++        transport,
++        audit_logger=logger,
++    )
++    assert result.delivered is True
++    assert result.attempts == 2
++    assert result.last_status_code == 202
++    assert result.backoff_seconds == [5]
++    assert calls["count"] == 2
++    assert all("X-Slot-Time" in h and "X-Slot-Sig-V1" in h for h in captured_headers)
++
++    events = logger.list_events("tenant-a")
++    assert len(events) == 1
++    assert events[0].action == "delivery_succeeded"
++    assert events[0].details["payload"]["patient_email"] == "[REDACTED]"
++    assert events[0].details["payload"]["booking_secret"] == "[REDACTED]"
++
++
++def test_deliver_with_retries_transport_exception_exhausts_to_dead_letter() -> None:
++    delivery = DeliveryAndExportService(records_provider=lambda: [])
++    logger = AuditLogger()
++    calls = {"count": 0}
++
++    def failing_transport(url: str, payload: dict, headers: dict) -> int:
++        del url, payload, headers
++        calls["count"] += 1
++        raise RuntimeError("network down")
++
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.com/webhook",
++        {"event": "x"},
++        "shared-secret",
++        failing_transport,
++        audit_logger=logger,
++    )
++    assert result.delivered is False
++    assert result.status == "dead-lettered"
++    assert result.attempts == 6
++    assert result.backoff_seconds == [5, 10, 15, 20, 25]
++    assert calls["count"] == 6
++    assert len(delivery.dead_letters) == 1
++    assert "transport error:" in delivery.dead_letters[0].error_message
++
++    events = logger.list_events("tenant-a")
++    assert len(events) == 1
++    assert events[0].action == "delivery_failed"
++
++
++def test_deliver_non_retryable_status_dead_letters_immediately() -> None:
++    delivery = DeliveryAndExportService(records_provider=lambda: [])
++
++    def transport(url: str, payload: dict, headers: dict) -> int:
++        del url, payload, headers
++        return 400
++
++    result = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.com/webhook",
++        {"event": "x"},
++        "shared-secret",
++        transport,
++    )
++    assert result.delivered is False
++    assert result.attempts == 1
++    assert result.last_status_code == 400
++    assert result.backoff_seconds == []
++    assert len(delivery.dead_letters) == 1
++
++
++def test_export_tenant_bundle_isolated_sorted_and_redacted() -> None:
++    records = [
++        DomainRecord(
++            record_id="r-1",
++            tenant_id="tenant-a",
++            record_type="reservation",
++            code="CLINIC",
++            value=1,
++            idempotency_key="k1",
++            created_at_utc="2026-01-01T10:00:00Z",
++            metadata={"patient_email": "p1@example.com"},
++        ),
++        DomainRecord(
++            record_id="r-2",
++            tenant_id="tenant-a",
++            record_type="release",
++            code="CLINIC",
++            value=1,
++            idempotency_key="k2",
++            created_at_utc="2026-01-02T10:00:00Z",
++            parent_id="r-1",
++            metadata={"nested": {"booking_secret": "s1"}},
++        ),
++        DomainRecord(
++            record_id="r-3",
++            tenant_id="tenant-b",
++            record_type="reservation",
++            code="LAB",
++            value=2,
++            idempotency_key="k3",
++            created_at_utc="2026-01-03T10:00:00Z",
++            metadata={"patient_email": "p2@example.com"},
++        ),
++    ]
++    delivery = DeliveryAndExportService(records_provider=lambda: records)
++
++    bundle = delivery.export_tenant_bundle("tenant-a")
++    assert bundle["schema_version"] == "1"
++    assert bundle["tenant_id"] == "tenant-a"
++    assert [r["record_id"] for r in bundle["records"]] == ["r-2", "r-1"]
++    assert bundle["records"][0]["metadata"]["nested"]["booking_secret"] == "[REDACTED]"
++    assert bundle["records"][1]["metadata"]["patient_email"] == "[REDACTED]"

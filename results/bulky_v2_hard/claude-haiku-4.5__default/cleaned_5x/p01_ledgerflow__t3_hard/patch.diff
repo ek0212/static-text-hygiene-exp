@@ -1,0 +1,1679 @@
+diff --git a/src/ledgerflow_core/audit.py b/src/ledgerflow_core/audit.py
+index 16432ce..2efd552 100755
+--- a/src/ledgerflow_core/audit.py
++++ b/src/ledgerflow_core/audit.py
+@@ -1,5 +1,6 @@
+ """Audit logger with recursive redaction for LedgerFlow Core."""
+ 
++import json
+ import uuid
+ from typing import Any, Dict, List
+ 
+@@ -7,6 +8,24 @@ from ledgerflow_core.clock import format_utc_iso, utc_now
+ from ledgerflow_core.errors import TenantIsolationError
+ from ledgerflow_core.models import AuditEvent
+ 
++REDACTED_KEYS = {"signing_secret", "api_token", "customer_email", "account_number"}
++
++
++def _redact_recursive(obj: Any) -> Any:
++    """Recursively redact sensitive keys to [REDACTED] without mutating caller inputs."""
++    if isinstance(obj, dict):
++        result = {}
++        for key, val in obj.items():
++            if key.lower() in REDACTED_KEYS:
++                result[key] = "[REDACTED]"
++            else:
++                result[key] = _redact_recursive(val)
++        return result
++    elif isinstance(obj, list):
++        return [_redact_recursive(item) for item in obj]
++    else:
++        return obj
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -22,4 +41,19 @@ class AuditLogger:
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        
++        # Redact sensitive keys recursively without mutating caller inputs
++        redacted_details = _redact_recursive(details)
++        
++        event = AuditEvent(
++            event_id=f"evt-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant_id,
++            action=action,
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redacted_details,
++        )
++        self._events.append(event)
++        return event
++
+diff --git a/src/ledgerflow_core/delivery.py b/src/ledgerflow_core/delivery.py
+index bdf41f7..f46d068 100755
+--- a/src/ledgerflow_core/delivery.py
++++ b/src/ledgerflow_core/delivery.py
+@@ -1,8 +1,13 @@
+ """Signed delivery, retry/DLQ dispatcher, and tenant export bundler for LedgerFlow Core."""
+ 
++import hashlib
++import hmac
++import json
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from ledgerflow_core.audit import AuditLogger
++from ledgerflow_core.audit import AuditLogger, _redact_recursive
++from ledgerflow_core.clock import format_utc_iso, utc_now
++from ledgerflow_core.errors import TenantIsolationError
+ from ledgerflow_core.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
+@@ -17,11 +22,49 @@ class DeliveryAndExportService:
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        # Per DEC-007 v3:
++        # X-LedgerCore-Timestamp: str(timestamp_unix)
++        # X-LedgerCore-Signature: "v2=<hex>"
++        # <hex> = HMAC-SHA256(secret.encode("utf-8"), f"{timestamp_unix}.{canonical_json}".encode("utf-8")).hexdigest()
++        # canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        
++        canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        message = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        signature = hmac.new(
++            secret.encode("utf-8"),
++            message,
++            hashlib.sha256,
++        ).hexdigest()
++        
++        return {
++            "X-LedgerCore-Timestamp": str(timestamp_unix),
++            "X-LedgerCore-Signature": f"v2={signature}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        # Per DEC-007 v3: requires "v2=" prefix, uses hmac.compare_digest
++        
++        timestamp_header = headers.get("X-LedgerCore-Timestamp", "")
++        signature_header = headers.get("X-LedgerCore-Signature", "")
++        
++        if not timestamp_header or not signature_header:
++            return False
++        
++        if not signature_header.startswith("v2="):
++            return False
++        
++        try:
++            timestamp_unix = int(timestamp_header)
++        except ValueError:
++            return False
++        
++        # Reconstruct the expected signature
++        expected_headers = self.build_headers(payload, secret, timestamp_unix)
++        expected_signature = expected_headers["X-LedgerCore-Signature"]
++        
++        # Use constant-time comparison
++        return hmac.compare_digest(signature_header, expected_signature)
+ 
+     def deliver_with_retries(
+         self,
+@@ -33,8 +76,148 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        # Per DEC-008 v3:
++        # - 4 total attempts max
++        # - backoff delays: [1, 2, 4]
++        # - retry on HTTP 5xx, 429, or transport exceptions
++        # - Other 4xx fails on attempt 1 with backoff_seconds=[]
++        # - Sanitized DeadLetterRecord appended on permanent failure
++        
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        
++        backoff_delays = [1, 2, 4]
++        max_attempts = 4
++        attempts = 0
++        last_status_code = None
++        delivered = False
++        backoff_seconds_used = []
++        
++        for attempt_num in range(1, max_attempts + 1):
++            attempts = attempt_num
++            timestamp_unix = int(utc_now().timestamp())
++            headers = self.build_headers(payload, secret, timestamp_unix)
++            
++            try:
++                status_code = transport(url, payload, headers)
++                last_status_code = status_code
++                
++                # Retry on 5xx or 429
++                if status_code >= 500 or status_code == 429:
++                    if attempt_num < max_attempts:
++                        # Apply backoff
++                        backoff_seconds_used.append(backoff_delays[attempt_num - 1])
++                        continue
++                    else:
++                        # Last attempt failed
++                        break
++                
++                # Other 4xx fails immediately
++                if 400 <= status_code < 500:
++                    break
++                
++                # 2xx success
++                if 200 <= status_code < 300:
++                    delivered = True
++                    break
++                
++            except Exception:
++                # Transport exception: retry if not last attempt
++                if attempt_num < max_attempts:
++                    backoff_seconds_used.append(backoff_delays[attempt_num - 1])
++                    continue
++                else:
++                    break
++        
++        # If not delivered, create dead-letter record
++        if not delivered:
++            # Sanitize error message: never contain raw secrets
++            error_msg = ""
++            if last_status_code is not None:
++                error_msg = f"HTTP {last_status_code}"
++            else:
++                error_msg = "Transport exception"
++            
++            # Redact payload before storing
++            redacted_payload = _redact_recursive(payload)
++            
++            dead_letter = DeadLetterRecord(
++                tenant_id=tenant_id,
++                url=url,
++                payload=redacted_payload,
++                attempts=attempts,
++                last_status_code=last_status_code,
++                status="dead_lettered",
++                created_at_utc=format_utc_iso(utc_now()),
++                error_message=error_msg,
++            )
++            self.dead_letters.append(dead_letter)
++            
++            # Audit log
++            if audit_logger:
++                audit_logger.record_event(
++                    tenant_id,
++                    "delivery_failed",
++                    {
++                        "url": url,
++                        "attempts": attempts,
++                        "last_status_code": last_status_code,
++                    },
++                )
++        else:
++            if audit_logger:
++                audit_logger.record_event(
++                    tenant_id,
++                    "delivery_succeeded",
++                    {"url": url, "attempts": attempts},
++                )
++        
++        return DeliveryResult(
++            delivered=delivered,
++            status="delivered" if delivered else "dead_lettered",
++            attempts=attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=backoff_seconds_used,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        # Per DEC-008 v3:
++        # - schema_version: "2"
++        # - tenant_id: tenant_id
++        # - exported_at_utc: UTC Z
++        # - records: sorted ascending by (created_at_utc, record_id)
++        # - with redacted metadata
++        
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        
++        # Get all records for this tenant
++        all_records = self._records_provider()
++        tenant_records = [r for r in all_records if r.tenant_id == tenant_id]
++        
++        # Sort by (created_at_utc, record_id)
++        sorted_records = sorted(tenant_records, key=lambda r: (r.created_at_utc, r.record_id))
++        
++        # Build export with redacted metadata
++        export_records = []
++        for rec in sorted_records:
++            redacted_metadata = _redact_recursive(rec.metadata)
++            export_records.append({
++                "record_id": rec.record_id,
++                "record_type": rec.record_type,
++                "code": rec.code,
++                "value": rec.value,
++                "idempotency_key": rec.idempotency_key,
++                "created_at_utc": rec.created_at_utc,
++                "parent_id": rec.parent_id,
++                "metadata": redacted_metadata,
++            })
++        
++        return {
++            "schema_version": "2",
++            "tenant_id": tenant_id,
++            "exported_at_utc": format_utc_iso(utc_now()),
++            "records": export_records,
++        }
++
+diff --git a/src/ledgerflow_core/service.py b/src/ledgerflow_core/service.py
+index 6c07954..bbaa8e8 100755
+--- a/src/ledgerflow_core/service.py
++++ b/src/ledgerflow_core/service.py
+@@ -91,8 +91,68 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Append a compensating refund entry without mutating the parent charge."""
+-        raise NotImplementedError("Implement refund_entry per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        amount = _validate_positive_int(amount_cents)
++        if not isinstance(parent_id, str) or not parent_id.strip():
++            raise RecordNotFoundError("parent_id must be a non-empty string")
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            raise IdempotencyConflictError("idempotency_key must be non-empty")
++        meta = dict(metadata or {})
++        fp = {"type": "refund", "value": amount, "parent_id": parent_id, "metadata": meta}
++        key = (tenant, idempotency_key)
++        
++        # Idempotency check runs before parent-existence checks (per DEC-004)
++        if key in self._idempotency:
++            prev_fp, prev_rec = self._idempotency[key]
++            if prev_fp != fp:
++                raise IdempotencyConflictError("Idempotency key reused with differing payload")
++            return prev_rec
++        
++        # Find the parent record
++        parent_rec = None
++        for rec in self._records:
++            if rec.record_id == parent_id:
++                parent_rec = rec
++                break
++        
++        if parent_rec is None:
++            raise RecordNotFoundError(f"Parent record {parent_id!r} not found")
++        
++        # Verify tenant isolation: parent must belong to same tenant
++        if parent_rec.tenant_id != tenant:
++            raise TenantIsolationError(f"Parent record belongs to different tenant")
++        
++        # Verify parent is a charge (not another refund)
++        if parent_rec.record_type != "charge":
++            raise RecordNotFoundError(f"Parent record {parent_id!r} is not a charge")
++        
++        # Create the refund record
++        rec = DomainRecord(
++            record_id=f"rec-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant,
++            record_type="refund",
++            code=parent_rec.code,
++            value=amount,
++            idempotency_key=idempotency_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=parent_id,
++            metadata=meta,
++        )
++        self._records.append(rec)
++        self._idempotency[key] = (fp, rec)
++        return rec
+ 
+     def get_tenant_balance(self, tenant_id: str, code: str) -> int:
+         """Return net balance (charges minus refunds) in integer minor units for ``tenant_id``."""
+-        raise NotImplementedError("Implement get_tenant_balance per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        
++        balance = 0
++        for rec in self._records:
++            if rec.tenant_id == tenant and rec.code == valid_code:
++                if rec.record_type == "charge":
++                    balance += rec.value
++                elif rec.record_type == "refund":
++                    balance -= rec.value
++        
++        return balance
+diff --git a/tests/test_audit.py b/tests/test_audit.py
+new file mode 100644
+index 0000000..caafc15
+--- /dev/null
++++ b/tests/test_audit.py
+@@ -0,0 +1,318 @@
++"""Unit tests for AuditLogger with redaction and tenant isolation."""
++
++import pytest
++
++from ledgerflow_core.audit import AuditLogger
++from ledgerflow_core.errors import TenantIsolationError
++
++
++def test_record_event_basic() -> None:
++    """Test basic event recording."""
++    logger = AuditLogger()
++    event = logger.record_event("tenant-a", "charge_posted", {"amount": 1000})
++    
++    assert event.tenant_id == "tenant-a"
++    assert event.action == "charge_posted"
++    assert event.details == {"amount": 1000}
++    assert event.created_at_utc.endswith("Z")
++    assert event.event_id.startswith("evt-")
++
++
++def test_record_event_multiple_events() -> None:
++    """Test recording multiple events."""
++    logger = AuditLogger()
++    event1 = logger.record_event("tenant-a", "charge_posted", {"amount": 1000})
++    event2 = logger.record_event("tenant-a", "refund_issued", {"amount": 300})
++    
++    assert event1.event_id != event2.event_id
++    assert len(logger.list_events("tenant-a")) == 2
++
++
++def test_record_event_redact_signing_secret() -> None:
++    """Test redaction of signing_secret key."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "webhook_delivered",
++        {"signing_secret": "sk-12345678", "url": "https://example.com"},
++    )
++    
++    assert event.details["signing_secret"] == "[REDACTED]"
++    assert event.details["url"] == "https://example.com"
++
++
++def test_record_event_redact_api_token() -> None:
++    """Test redaction of api_token key."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "auth_check",
++        {"api_token": "sk-abc123", "user_id": "user-1"},
++    )
++    
++    assert event.details["api_token"] == "[REDACTED]"
++    assert event.details["user_id"] == "user-1"
++
++
++def test_record_event_redact_customer_email() -> None:
++    """Test redaction of customer_email key."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "customer_updated",
++        {"customer_email": "john@example.com", "customer_id": "cust-1"},
++    )
++    
++    assert event.details["customer_email"] == "[REDACTED]"
++    assert event.details["customer_id"] == "cust-1"
++
++
++def test_record_event_redact_account_number() -> None:
++    """Test redaction of account_number key."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "payment_processed",
++        {"account_number": "4111111111111111", "amount": 1000},
++    )
++    
++    assert event.details["account_number"] == "[REDACTED]"
++    assert event.details["amount"] == 1000
++
++
++def test_record_event_redact_case_insensitive() -> None:
++    """Test redaction works with case-insensitive key matching."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "test",
++        {
++            "signing_secret": "secret1",
++            "SIGNING_SECRET": "secret2",
++            "Signing_Secret": "secret3",
++            "API_TOKEN": "token1",
++            "CUSTOMER_EMAIL": "email1",
++            "ACCOUNT_NUMBER": "acct1",
++        },
++    )
++    
++    assert event.details["signing_secret"] == "[REDACTED]"
++    assert event.details["SIGNING_SECRET"] == "[REDACTED]"
++    assert event.details["Signing_Secret"] == "[REDACTED]"
++    assert event.details["API_TOKEN"] == "[REDACTED]"
++    assert event.details["CUSTOMER_EMAIL"] == "[REDACTED]"
++    assert event.details["ACCOUNT_NUMBER"] == "[REDACTED]"
++
++
++def test_record_event_redact_nested_dict() -> None:
++    """Test redaction in nested dictionaries."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "config_updated",
++        {
++            "webhook": {
++                "url": "https://example.com",
++                "signing_secret": "sk-secret",
++                "headers": {"api_token": "token-123"},
++            },
++        },
++    )
++    
++    assert event.details["webhook"]["signing_secret"] == "[REDACTED]"
++    assert event.details["webhook"]["headers"]["api_token"] == "[REDACTED]"
++    assert event.details["webhook"]["url"] == "https://example.com"
++
++
++def test_record_event_redact_list_items() -> None:
++    """Test redaction in list items."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "batch_process",
++        {
++            "items": [
++                {"id": "item-1", "api_token": "token-1"},
++                {"id": "item-2", "api_token": "token-2"},
++            ],
++        },
++    )
++    
++    assert event.details["items"][0]["api_token"] == "[REDACTED]"
++    assert event.details["items"][1]["api_token"] == "[REDACTED]"
++    assert event.details["items"][0]["id"] == "item-1"
++    assert event.details["items"][1]["id"] == "item-2"
++
++
++def test_record_event_redact_deeply_nested() -> None:
++    """Test redaction with deeply nested structures."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "deep_test",
++        {
++            "level1": {
++                "level2": {
++                    "level3": {
++                        "signing_secret": "secret",
++                        "data": "public",
++                    },
++                },
++            },
++        },
++    )
++    
++    assert event.details["level1"]["level2"]["level3"]["signing_secret"] == "[REDACTED]"
++    assert event.details["level1"]["level2"]["level3"]["data"] == "public"
++
++
++def test_record_event_redact_mixed_structures() -> None:
++    """Test redaction with mixed lists and dicts."""
++    logger = AuditLogger()
++    event = logger.record_event(
++        "tenant-a",
++        "mixed",
++        {
++            "config": [
++                {
++                    "webhook": {"url": "url1", "signing_secret": "secret1"},
++                    "api_token": "token1",
++                },
++                {
++                    "webhook": {"url": "url2", "api_token": "token2"},
++                },
++            ],
++        },
++    )
++    
++    assert event.details["config"][0]["webhook"]["signing_secret"] == "[REDACTED]"
++    assert event.details["config"][0]["api_token"] == "[REDACTED]"
++    assert event.details["config"][1]["webhook"]["api_token"] == "[REDACTED]"
++
++
++def test_record_event_does_not_mutate_caller_input() -> None:
++    """Test that original details dict is not mutated."""
++    logger = AuditLogger()
++    original_details = {
++        "signing_secret": "sk-secret",
++        "public_field": "data",
++        "nested": {"api_token": "token-123"},
++    }
++    details_copy = {
++        "signing_secret": "sk-secret",
++        "public_field": "data",
++        "nested": {"api_token": "token-123"},
++    }
++    
++    logger.record_event("tenant-a", "test", original_details)
++    
++    # Original should not be mutated
++    assert original_details == details_copy
++
++
++def test_list_events_by_tenant() -> None:
++    """Test list_events filters by tenant."""
++    logger = AuditLogger()
++    logger.record_event("tenant-a", "action1", {})
++    logger.record_event("tenant-b", "action2", {})
++    logger.record_event("tenant-a", "action3", {})
++    
++    events_a = logger.list_events("tenant-a")
++    events_b = logger.list_events("tenant-b")
++    
++    assert len(events_a) == 2
++    assert len(events_b) == 1
++    assert all(e.tenant_id == "tenant-a" for e in events_a)
++    assert all(e.tenant_id == "tenant-b" for e in events_b)
++
++
++def test_list_events_empty_tenant() -> None:
++    """Test list_events with empty tenant raises TenantIsolationError."""
++    logger = AuditLogger()
++    
++    with pytest.raises(TenantIsolationError):
++        logger.list_events("")
++
++
++def test_list_events_whitespace_tenant() -> None:
++    """Test list_events with whitespace-only tenant raises TenantIsolationError."""
++    logger = AuditLogger()
++    
++    with pytest.raises(TenantIsolationError):
++        logger.list_events("   ")
++
++
++def test_list_events_no_records() -> None:
++    """Test list_events returns empty list for tenant with no events."""
++    logger = AuditLogger()
++    logger.record_event("tenant-a", "action1", {})
++    
++    events_b = logger.list_events("tenant-b")
++    assert events_b == []
++
++
++def test_record_event_empty_tenant() -> None:
++    """Test record_event with empty tenant raises TenantIsolationError."""
++    logger = AuditLogger()
++    
++    with pytest.raises(TenantIsolationError):
++        logger.record_event("", "action", {})
++
++
++def test_record_event_whitespace_tenant() -> None:
++    """Test record_event with whitespace-only tenant raises TenantIsolationError."""
++    logger = AuditLogger()
++    
++    with pytest.raises(TenantIsolationError):
++        logger.record_event("   ", "action", {})
++
++
++def test_record_event_with_empty_details() -> None:
++    """Test recording event with empty details dict."""
++    logger = AuditLogger()
++    event = logger.record_event("tenant-a", "empty_action", {})
++    
++    assert event.details == {}
++
++
++def test_record_event_idempotent_calls_different_ids() -> None:
++    """Test that identical calls produce different event IDs."""
++    logger = AuditLogger()
++    event1 = logger.record_event("tenant-a", "action", {"data": "value"})
++    event2 = logger.record_event("tenant-a", "action", {"data": "value"})
++    
++    assert event1.event_id != event2.event_id
++
++
++def test_record_event_timestamp_format() -> None:
++    """Test that timestamp is in UTC Z format."""
++    logger = AuditLogger()
++    event = logger.record_event("tenant-a", "action", {})
++    
++    assert event.created_at_utc.endswith("Z")
++    # Basic ISO 8601 format check
++    assert "T" in event.created_at_utc
++    assert event.created_at_utc.count(":") == 2
++
++
++def test_audit_logger_cross_tenant_isolation() -> None:
++    """Test full tenant isolation with multiple operations."""
++    logger = AuditLogger()
++    
++    # Tenant A events
++    logger.record_event("tenant-a", "action1", {"signing_secret": "secret-a"})
++    logger.record_event("tenant-a", "action2", {"data": "value-a"})
++    
++    # Tenant B events
++    logger.record_event("tenant-b", "action1", {"signing_secret": "secret-b"})
++    
++    # Verify isolation
++    events_a = logger.list_events("tenant-a")
++    events_b = logger.list_events("tenant-b")
++    
++    assert len(events_a) == 2
++    assert len(events_b) == 1
++    
++    # Verify redaction happened independently
++    assert all(e.tenant_id == "tenant-a" for e in events_a)
++    assert all(e.tenant_id == "tenant-b" for e in events_b)
+diff --git a/tests/test_delivery.py b/tests/test_delivery.py
+new file mode 100644
+index 0000000..23c25bb
+--- /dev/null
++++ b/tests/test_delivery.py
+@@ -0,0 +1,610 @@
++"""Unit tests for DeliveryAndExportService with signing, retries, and exports."""
++
++import json
++from typing import Any, Dict, List
++
++import pytest
++
++from ledgerflow_core.audit import AuditLogger
++from ledgerflow_core.delivery import DeliveryAndExportService
++from ledgerflow_core.errors import TenantIsolationError
++from ledgerflow_core.models import DomainRecord
++from ledgerflow_core.service import CoreService
++
++
++class TestBuildHeaders:
++    """Tests for build_headers signature generation."""
++
++    def test_build_headers_v2_signature(self) -> None:
++        """Test that headers contain v2= prefix."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "my-secret"
++        timestamp = 1234567890
++        
++        headers = svc.build_headers(payload, secret, timestamp)
++        
++        assert "X-LedgerCore-Timestamp" in headers
++        assert "X-LedgerCore-Signature" in headers
++        assert headers["X-LedgerCore-Timestamp"] == "1234567890"
++        assert headers["X-LedgerCore-Signature"].startswith("v2=")
++
++    def test_build_headers_canonical_json(self) -> None:
++        """Test that payload is canonicalized (sorted keys)."""
++        svc = DeliveryAndExportService(lambda: [])
++        secret = "secret"
++        timestamp = 1000
++        
++        # Same data, different order
++        payload1 = {"z": 1, "a": 2, "m": 3}
++        payload2 = {"a": 2, "m": 3, "z": 1}
++        
++        headers1 = svc.build_headers(payload1, secret, timestamp)
++        headers2 = svc.build_headers(payload2, secret, timestamp)
++        
++        # Signatures should match
++        assert headers1["X-LedgerCore-Signature"] == headers2["X-LedgerCore-Signature"]
++
++    def test_build_headers_different_secret_different_signature(self) -> None:
++        """Test that different secrets produce different signatures."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        timestamp = 1234567890
++        
++        headers1 = svc.build_headers(payload, "secret1", timestamp)
++        headers2 = svc.build_headers(payload, "secret2", timestamp)
++        
++        assert headers1["X-LedgerCore-Signature"] != headers2["X-LedgerCore-Signature"]
++
++    def test_build_headers_different_payload_different_signature(self) -> None:
++        """Test that different payloads produce different signatures."""
++        svc = DeliveryAndExportService(lambda: [])
++        secret = "secret"
++        timestamp = 1234567890
++        
++        headers1 = svc.build_headers({"amount": 100}, secret, timestamp)
++        headers2 = svc.build_headers({"amount": 200}, secret, timestamp)
++        
++        assert headers1["X-LedgerCore-Signature"] != headers2["X-LedgerCore-Signature"]
++
++    def test_build_headers_different_timestamp_different_signature(self) -> None:
++        """Test that different timestamps produce different signatures."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "secret"
++        
++        headers1 = svc.build_headers(payload, secret, 1000)
++        headers2 = svc.build_headers(payload, secret, 2000)
++        
++        assert headers1["X-LedgerCore-Signature"] != headers2["X-LedgerCore-Signature"]
++
++
++class TestVerifySignature:
++    """Tests for verify_signature validation."""
++
++    def test_verify_signature_valid(self) -> None:
++        """Test verification of valid signature."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "my-secret"
++        timestamp = 1234567890
++        
++        headers = svc.build_headers(payload, secret, timestamp)
++        
++        is_valid = svc.verify_signature(payload, secret, headers)
++        assert is_valid
++
++    def test_verify_signature_missing_timestamp(self) -> None:
++        """Test verification fails with missing timestamp header."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        
++        headers = {"X-LedgerCore-Signature": "v2=abc123"}
++        
++        is_valid = svc.verify_signature(payload, "secret", headers)
++        assert not is_valid
++
++    def test_verify_signature_missing_signature(self) -> None:
++        """Test verification fails with missing signature header."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        
++        headers = {"X-LedgerCore-Timestamp": "1234567890"}
++        
++        is_valid = svc.verify_signature(payload, "secret", headers)
++        assert not is_valid
++
++    def test_verify_signature_missing_v2_prefix(self) -> None:
++        """Test verification fails without v2= prefix."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "secret"
++        timestamp = 1234567890
++        
++        # Build valid headers, then tamper
++        headers = svc.build_headers(payload, secret, timestamp)
++        headers["X-LedgerCore-Signature"] = "v1=" + headers["X-LedgerCore-Signature"].split("=")[1]
++        
++        is_valid = svc.verify_signature(payload, secret, headers)
++        assert not is_valid
++
++    def test_verify_signature_invalid_timestamp(self) -> None:
++        """Test verification fails with non-numeric timestamp."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        
++        headers = {
++            "X-LedgerCore-Timestamp": "not-a-number",
++            "X-LedgerCore-Signature": "v2=abc123",
++        }
++        
++        is_valid = svc.verify_signature(payload, "secret", headers)
++        assert not is_valid
++
++    def test_verify_signature_tampered_payload(self) -> None:
++        """Test verification fails when payload is tampered."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "secret"
++        timestamp = 1234567890
++        
++        headers = svc.build_headers(payload, secret, timestamp)
++        
++        # Tamper with payload
++        payload_tampered = {"amount": 200}
++        
++        is_valid = svc.verify_signature(payload_tampered, secret, headers)
++        assert not is_valid
++
++    def test_verify_signature_tampered_signature(self) -> None:
++        """Test verification fails with tampered signature."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "secret"
++        timestamp = 1234567890
++        
++        headers = svc.build_headers(payload, secret, timestamp)
++        
++        # Tamper with signature
++        headers["X-LedgerCore-Signature"] = "v2=0000000000000000000000000000000000000000000000000000000000000000"
++        
++        is_valid = svc.verify_signature(payload, secret, headers)
++        assert not is_valid
++
++    def test_verify_signature_wrong_secret(self) -> None:
++        """Test verification fails with wrong secret."""
++        svc = DeliveryAndExportService(lambda: [])
++        payload = {"amount": 100}
++        secret = "secret"
++        timestamp = 1234567890
++        
++        headers = svc.build_headers(payload, secret, timestamp)
++        
++        is_valid = svc.verify_signature(payload, "wrong-secret", headers)
++        assert not is_valid
++
++
++class TestDeliverWithRetries:
++    """Tests for deliver_with_retries retry logic."""
++
++    def test_deliver_success_first_attempt(self) -> None:
++        """Test successful delivery on first attempt."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            return 200
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert result.delivered
++        assert result.attempts == 1
++        assert result.backoff_seconds == []
++        assert result.last_status_code == 200
++
++    def test_deliver_success_after_retry_500(self) -> None:
++        """Test successful delivery after retrying 500 error."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        attempt_count = 0
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            nonlocal attempt_count
++            attempt_count += 1
++            if attempt_count == 1:
++                return 500
++            return 200
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert result.delivered
++        assert result.attempts == 2
++        assert result.backoff_seconds == [1]
++        assert result.last_status_code == 200
++
++    def test_deliver_success_after_retry_429(self) -> None:
++        """Test successful delivery after retrying 429 error."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        attempt_count = 0
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            nonlocal attempt_count
++            attempt_count += 1
++            if attempt_count == 1:
++                return 429
++            return 200
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert result.delivered
++        assert result.attempts == 2
++        assert result.backoff_seconds == [1]
++
++    def test_deliver_fail_4xx_no_retry(self) -> None:
++        """Test 4xx errors fail on first attempt without retry."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            return 400
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert not result.delivered
++        assert result.attempts == 1
++        assert result.backoff_seconds == []
++        assert result.last_status_code == 400
++
++    def test_deliver_fail_max_attempts(self) -> None:
++        """Test failure after max attempts (4)."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        attempt_count = 0
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            nonlocal attempt_count
++            attempt_count += 1
++            return 500
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert not result.delivered
++        assert result.attempts == 4
++        assert result.backoff_seconds == [1, 2, 4]  # 3 delays for 4 attempts
++        assert result.last_status_code == 500
++
++    def test_deliver_transport_exception_retry(self) -> None:
++        """Test retrying on transport exceptions."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        attempt_count = 0
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            nonlocal attempt_count
++            attempt_count += 1
++            if attempt_count == 1:
++                raise Exception("Connection timeout")
++            return 200
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert result.delivered
++        assert result.attempts == 2
++        assert result.backoff_seconds == [1]
++
++    def test_deliver_transport_exception_max_attempts(self) -> None:
++        """Test failure after max attempts with transport exceptions."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            raise Exception("Connection timeout")
++        
++        result = svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++        )
++        
++        assert not result.delivered
++        assert result.attempts == 4
++        assert result.last_status_code is None
++
++    def test_deliver_dead_letter_recorded(self) -> None:
++        """Test dead-letter record is created on permanent failure."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            return 500
++        
++        svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100, "signing_secret": "secret"},
++            "secret",
++            mock_transport,
++        )
++        
++        assert len(svc.dead_letters) == 1
++        dead_letter = svc.dead_letters[0]
++        assert dead_letter.tenant_id == "tenant-a"
++        assert dead_letter.url == "https://example.com/webhook"
++        assert dead_letter.status == "dead_lettered"
++        # Verify redaction
++        assert dead_letter.payload.get("signing_secret") == "[REDACTED]"
++
++    def test_deliver_empty_tenant(self) -> None:
++        """Test empty tenant_id raises TenantIsolationError."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            return 200
++        
++        with pytest.raises(TenantIsolationError):
++            svc.deliver_with_retries(
++                "",
++                "https://example.com/webhook",
++                {"amount": 100},
++                "secret",
++                mock_transport,
++            )
++
++    def test_deliver_audit_logging(self) -> None:
++        """Test audit logging during delivery."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        audit_logger = AuditLogger()
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            return 200
++        
++        svc.deliver_with_retries(
++            "tenant-a",
++            "https://example.com/webhook",
++            {"amount": 100},
++            "secret",
++            mock_transport,
++            audit_logger=audit_logger,
++        )
++        
++        events = audit_logger.list_events("tenant-a")
++        assert len(events) == 1
++        assert events[0].action == "delivery_succeeded"
++
++
++class TestExportTenantBundle:
++    """Tests for export_tenant_bundle."""
++
++    def test_export_basic(self) -> None:
++        """Test basic export with schema version and structure."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        core_svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        
++        assert bundle["schema_version"] == "2"
++        assert bundle["tenant_id"] == "tenant-a"
++        assert bundle["exported_at_utc"].endswith("Z")
++        assert isinstance(bundle["records"], list)
++
++    def test_export_records_sorted(self) -> None:
++        """Test records are sorted by (created_at_utc, record_id)."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        # Add records in reverse order
++        core_svc.post_charge("tenant-a", 1000, "USD", "idem-3")
++        core_svc.post_charge("tenant-a", 500, "USD", "idem-2")
++        core_svc.post_charge("tenant-a", 300, "USD", "idem-1")
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        records = bundle["records"]
++        
++        # Verify sorting is by created_at_utc then record_id
++        for i in range(len(records) - 1):
++            curr = records[i]
++            next_rec = records[i + 1]
++            curr_key = (curr["created_at_utc"], curr["record_id"])
++            next_key = (next_rec["created_at_utc"], next_rec["record_id"])
++            assert curr_key <= next_key
++
++    def test_export_redacted_metadata(self) -> None:
++        """Test metadata is redacted in export."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        metadata = {
++            "order_id": "ord-123",
++            "api_token": "token-secret",
++            "public": "data",
++        }
++        core_svc.post_charge("tenant-a", 1000, "USD", "idem-1", metadata=metadata)
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        exported_metadata = bundle["records"][0]["metadata"]
++        
++        assert exported_metadata["api_token"] == "[REDACTED]"
++        assert exported_metadata["order_id"] == "ord-123"
++        assert exported_metadata["public"] == "data"
++
++    def test_export_tenant_isolated(self) -> None:
++        """Test export only includes records for specified tenant."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        core_svc.post_charge("tenant-a", 1000, "USD", "idem-a")
++        core_svc.post_charge("tenant-b", 500, "USD", "idem-b")
++        
++        bundle_a = svc.export_tenant_bundle("tenant-a")
++        bundle_b = svc.export_tenant_bundle("tenant-b")
++        
++        assert len(bundle_a["records"]) == 1
++        assert len(bundle_b["records"]) == 1
++        assert bundle_a["records"][0]["record_type"] == "charge"
++
++    def test_export_with_refunds(self) -> None:
++        """Test export includes refunds."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        charge = core_svc.post_charge("tenant-a", 1000, "USD", "idem-charge")
++        core_svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund")
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        
++        assert len(bundle["records"]) == 2
++        # Find charge and refund records
++        charge_rec = next(r for r in bundle["records"] if r["record_type"] == "charge")
++        refund_rec = next(r for r in bundle["records"] if r["record_type"] == "refund")
++        assert refund_rec["parent_id"] == charge_rec["record_id"]
++
++    def test_export_empty_tenant(self) -> None:
++        """Test export with empty tenant raises TenantIsolationError."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        with pytest.raises(TenantIsolationError):
++            svc.export_tenant_bundle("")
++
++    def test_export_no_records(self) -> None:
++        """Test export with no records returns empty list."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        
++        assert bundle["records"] == []
++
++    def test_export_record_structure(self) -> None:
++        """Test exported record has correct structure."""
++        core_svc = CoreService()
++        svc = DeliveryAndExportService(core_svc.all_records)
++        
++        core_svc.post_charge(
++            "tenant-a", 1000, "USD", "idem-1", metadata={"key": "value"}
++        )
++        
++        bundle = svc.export_tenant_bundle("tenant-a")
++        record = bundle["records"][0]
++        
++        assert "record_id" in record
++        assert "record_type" in record
++        assert "code" in record
++        assert "value" in record
++        assert "idempotency_key" in record
++        assert "created_at_utc" in record
++        assert "parent_id" in record
++        assert "metadata" in record
++
++
++class TestCrossModuleIntegration:
++    """Integration tests across service, audit, and delivery."""
++
++    def test_full_workflow_with_audit(self) -> None:
++        """Test complete workflow with charges, refunds, and audit."""
++        core_svc = CoreService()
++        audit_logger = AuditLogger()
++        delivery_svc = DeliveryAndExportService(core_svc.all_records)
++        
++        # Record charge
++        charge = core_svc.post_charge("tenant-a", 1000, "USD", "idem-charge")
++        audit_logger.record_event(
++            "tenant-a",
++            "charge_posted",
++            {"amount": 1000, "api_token": "secret"},
++        )
++        
++        # Record refund
++        refund = core_svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund")
++        audit_logger.record_event(
++            "tenant-a", "refund_issued", {"amount": 300}
++        )
++        
++        # Verify balance
++        balance = core_svc.get_tenant_balance("tenant-a", "USD")
++        assert balance == 700
++        
++        # Verify audit events
++        events = audit_logger.list_events("tenant-a")
++        assert len(events) == 2
++        assert events[0].details["api_token"] == "[REDACTED]"
++        
++        # Export and verify
++        bundle = delivery_svc.export_tenant_bundle("tenant-a")
++        assert len(bundle["records"]) == 2
++
++    def test_delivery_with_service_integration(self) -> None:
++        """Test delivery service with actual core service records."""
++        core_svc = CoreService()
++        delivery_svc = DeliveryAndExportService(core_svc.all_records)
++        
++        # Create some records
++        core_svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++        
++        # Export and verify payload structure
++        bundle = delivery_svc.export_tenant_bundle("tenant-a")
++        
++        def mock_transport(url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++            # Verify headers are present
++            assert "X-LedgerCore-Timestamp" in headers
++            assert "X-LedgerCore-Signature" in headers
++            return 200
++        
++        result = delivery_svc.deliver_with_retries(
++            "tenant-a",
++            "https://webhook.example.com",
++            bundle,
++            "webhook-secret",
++            mock_transport,
++        )
++        
++        assert result.delivered
++        assert result.attempts == 1
++
+diff --git a/tests/test_service.py b/tests/test_service.py
+new file mode 100644
+index 0000000..ad80b60
+--- /dev/null
++++ b/tests/test_service.py
+@@ -0,0 +1,379 @@
++"""Unit tests for CoreService covering refunds, balance tracking, and tenant isolation."""
++
++import pytest
++
++from ledgerflow_core.errors import (
++    IdempotencyConflictError,
++    InvalidCodeError,
++    InvalidValueError,
++    RecordNotFoundError,
++    TenantIsolationError,
++)
++from ledgerflow_core.models import DomainRecord
++from ledgerflow_core.service import CoreService
++
++
++def test_post_charge_basic() -> None:
++    """Test basic charge creation."""
++    svc = CoreService()
++    rec = svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    assert rec.record_type == "charge"
++    assert rec.value == 1000
++    assert rec.code == "USD"
++    assert rec.tenant_id == "tenant-a"
++    assert rec.idempotency_key == "idem-1"
++    assert rec.created_at_utc.endswith("Z")
++    assert rec.parent_id is None
++
++
++def test_post_charge_with_metadata() -> None:
++    """Test charge creation with metadata."""
++    svc = CoreService()
++    metadata = {"order_id": "ord-123", "source": "api"}
++    rec = svc.post_charge("tenant-a", 500, "EUR", "idem-2", metadata=metadata)
++    assert rec.metadata == metadata
++
++
++def test_post_charge_idempotent_replay() -> None:
++    """Test identical idempotent replay returns same record."""
++    svc = CoreService()
++    first = svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    second = svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    assert first.record_id == second.record_id
++    assert len(svc.all_records()) == 1
++
++
++def test_post_charge_idempotency_conflict() -> None:
++    """Test differing payload with same idempotency key raises conflict."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    with pytest.raises(IdempotencyConflictError) as exc_info:
++        svc.post_charge("tenant-a", 2000, "USD", "idem-1")
++    assert "differing" in str(exc_info.value).lower()
++
++
++def test_post_charge_idempotency_conflict_different_code() -> None:
++    """Test differing code with same idempotency key raises conflict."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    with pytest.raises(IdempotencyConflictError):
++        svc.post_charge("tenant-a", 1000, "EUR", "idem-1")
++
++
++def test_post_charge_idempotency_conflict_different_metadata() -> None:
++    """Test differing metadata with same idempotency key raises conflict."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1", metadata={"key": "value1"})
++    with pytest.raises(IdempotencyConflictError):
++        svc.post_charge("tenant-a", 1000, "USD", "idem-1", metadata={"key": "value2"})
++
++
++def test_post_charge_invalid_amount_float() -> None:
++    """Test float amount raises InvalidValueError."""
++    svc = CoreService()
++    with pytest.raises(InvalidValueError):
++        svc.post_charge("tenant-a", 10.5, "USD", "idem-1")  # type: ignore[arg-type]
++
++
++def test_post_charge_invalid_amount_bool() -> None:
++    """Test bool amount raises InvalidValueError."""
++    svc = CoreService()
++    with pytest.raises(InvalidValueError):
++        svc.post_charge("tenant-a", True, "USD", "idem-1")  # type: ignore[arg-type]
++
++
++def test_post_charge_invalid_amount_negative() -> None:
++    """Test negative amount raises InvalidValueError."""
++    svc = CoreService()
++    with pytest.raises(InvalidValueError):
++        svc.post_charge("tenant-a", -100, "USD", "idem-1")
++
++
++def test_post_charge_invalid_amount_zero() -> None:
++    """Test zero amount raises InvalidValueError."""
++    svc = CoreService()
++    with pytest.raises(InvalidValueError):
++        svc.post_charge("tenant-a", 0, "USD", "idem-1")
++
++
++def test_post_charge_invalid_code() -> None:
++    """Test invalid code raises InvalidCodeError."""
++    svc = CoreService()
++    with pytest.raises(InvalidCodeError):
++        svc.post_charge("tenant-a", 1000, "JPY", "idem-1")
++
++
++def test_post_charge_invalid_code_lowercase() -> None:
++    """Test lowercase code raises InvalidCodeError."""
++    svc = CoreService()
++    with pytest.raises(InvalidCodeError):
++        svc.post_charge("tenant-a", 1000, "usd", "idem-1")
++
++
++def test_post_charge_empty_tenant() -> None:
++    """Test empty tenant_id raises TenantIsolationError."""
++    svc = CoreService()
++    with pytest.raises(TenantIsolationError):
++        svc.post_charge("", 1000, "USD", "idem-1")
++
++
++def test_post_charge_whitespace_tenant() -> None:
++    """Test whitespace-only tenant_id raises TenantIsolationError."""
++    svc = CoreService()
++    with pytest.raises(TenantIsolationError):
++        svc.post_charge("   ", 1000, "USD", "idem-1")
++
++
++def test_post_charge_empty_idempotency_key() -> None:
++    """Test empty idempotency_key raises IdempotencyConflictError."""
++    svc = CoreService()
++    with pytest.raises(IdempotencyConflictError):
++        svc.post_charge("tenant-a", 1000, "USD", "")
++
++
++def test_refund_entry_basic() -> None:
++    """Test basic refund creation against a charge."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    refund = svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    
++    assert refund.record_type == "refund"
++    assert refund.value == 300
++    assert refund.code == charge.code
++    assert refund.parent_id == charge.record_id
++    assert refund.tenant_id == "tenant-a"
++    assert refund.created_at_utc.endswith("Z")
++
++
++def test_refund_entry_with_metadata() -> None:
++    """Test refund creation with metadata."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    metadata = {"reason": "customer_request"}
++    refund = svc.refund_entry(
++        "tenant-a", charge.record_id, 300, "idem-refund-1", metadata=metadata
++    )
++    assert refund.metadata == metadata
++
++
++def test_refund_entry_idempotent_replay() -> None:
++    """Test identical refund replay returns same record."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    first = svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    second = svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    assert first.record_id == second.record_id
++    assert len(svc.all_records()) == 2  # Only charge and refund, no duplicates
++
++
++def test_refund_entry_idempotency_conflict() -> None:
++    """Test differing payload with same idempotency key raises conflict."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    
++    # Same parent, different amount
++    with pytest.raises(IdempotencyConflictError):
++        svc.refund_entry("tenant-a", charge.record_id, 200, "idem-refund-1")
++
++
++def test_refund_entry_idempotency_conflict_different_parent() -> None:
++    """Test differing parent with same idempotency key raises conflict."""
++    svc = CoreService()
++    charge1 = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    charge2 = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-2")
++    
++    svc.refund_entry("tenant-a", charge1.record_id, 300, "idem-refund-1")
++    
++    # Different parent, same amount
++    with pytest.raises(IdempotencyConflictError):
++        svc.refund_entry("tenant-a", charge2.record_id, 300, "idem-refund-1")
++
++
++def test_refund_entry_nonexistent_parent() -> None:
++    """Test refund against nonexistent parent raises RecordNotFoundError."""
++    svc = CoreService()
++    with pytest.raises(RecordNotFoundError) as exc_info:
++        svc.refund_entry("tenant-a", "rec-nonexistent", 300, "idem-refund-1")
++    assert "not found" in str(exc_info.value).lower()
++
++
++def test_refund_entry_cross_tenant_parent() -> None:
++    """Test refund against different tenant's parent raises TenantIsolationError."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    
++    with pytest.raises(TenantIsolationError):
++        svc.refund_entry("tenant-b", charge.record_id, 300, "idem-refund-1")
++
++
++def test_refund_entry_against_refund() -> None:
++    """Test refund against another refund raises RecordNotFoundError."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    refund = svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    
++    # Cannot refund a refund (parent must be charge)
++    with pytest.raises(RecordNotFoundError):
++        svc.refund_entry("tenant-a", refund.record_id, 100, "idem-refund-2")
++
++
++def test_refund_entry_invalid_amount() -> None:
++    """Test invalid refund amount raises InvalidValueError."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    
++    with pytest.raises(InvalidValueError):
++        svc.refund_entry("tenant-a", charge.record_id, -100, "idem-refund-1")
++
++
++def test_refund_entry_empty_idempotency_key() -> None:
++    """Test empty idempotency_key raises IdempotencyConflictError."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    
++    with pytest.raises(IdempotencyConflictError):
++        svc.refund_entry("tenant-a", charge.record_id, 300, "")
++
++
++def test_refund_entry_empty_parent_id() -> None:
++    """Test empty parent_id raises RecordNotFoundError."""
++    svc = CoreService()
++    with pytest.raises(RecordNotFoundError):
++        svc.refund_entry("tenant-a", "", 300, "idem-refund-1")
++
++
++def test_get_tenant_balance_single_charge() -> None:
++    """Test balance with single charge."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 1000
++
++
++def test_get_tenant_balance_multiple_charges() -> None:
++    """Test balance with multiple charges."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    svc.post_charge("tenant-a", 500, "USD", "idem-2")
++    
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 1500
++
++
++def test_get_tenant_balance_with_refund() -> None:
++    """Test balance with charge and refund."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 700
++
++
++def test_get_tenant_balance_multiple_refunds() -> None:
++    """Test balance with multiple refunds."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    svc.refund_entry("tenant-a", charge.record_id, 300, "idem-refund-1")
++    svc.refund_entry("tenant-a", charge.record_id, 200, "idem-refund-2")
++    
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 500
++
++
++def test_get_tenant_balance_multiple_currencies() -> None:
++    """Test balance is per-currency."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-usd")
++    svc.post_charge("tenant-a", 500, "EUR", "idem-eur")
++    
++    usd_balance = svc.get_tenant_balance("tenant-a", "USD")
++    eur_balance = svc.get_tenant_balance("tenant-a", "EUR")
++    
++    assert usd_balance == 1000
++    assert eur_balance == 500
++
++
++def test_get_tenant_balance_isolated_by_tenant() -> None:
++    """Test balance is isolated per tenant."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-a")
++    svc.post_charge("tenant-b", 500, "USD", "idem-b")
++    
++    balance_a = svc.get_tenant_balance("tenant-a", "USD")
++    balance_b = svc.get_tenant_balance("tenant-b", "USD")
++    
++    assert balance_a == 1000
++    assert balance_b == 500
++
++
++def test_get_tenant_balance_zero() -> None:
++    """Test balance with equal charges and refunds."""
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-1")
++    svc.refund_entry("tenant-a", charge.record_id, 1000, "idem-refund-1")
++    
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 0
++
++
++def test_get_tenant_balance_empty_tenant() -> None:
++    """Test empty tenant_id raises TenantIsolationError."""
++    svc = CoreService()
++    with pytest.raises(TenantIsolationError):
++        svc.get_tenant_balance("", "USD")
++
++
++def test_get_tenant_balance_invalid_code() -> None:
++    """Test invalid code raises InvalidCodeError."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    
++    with pytest.raises(InvalidCodeError):
++        svc.get_tenant_balance("tenant-a", "JPY")
++
++
++def test_get_tenant_balance_no_records() -> None:
++    """Test balance for tenant with no records returns 0."""
++    svc = CoreService()
++    balance = svc.get_tenant_balance("tenant-a", "USD")
++    assert balance == 0
++
++
++def test_all_records_returns_copy() -> None:
++    """Test all_records returns a shallow copy, not the internal list."""
++    svc = CoreService()
++    svc.post_charge("tenant-a", 1000, "USD", "idem-1")
++    
++    records1 = svc.all_records()
++    records2 = svc.all_records()
++    
++    # Different list objects
++    assert records1 is not records2
++    # Same content
++    assert records1 == records2
++
++
++def test_cross_tenant_isolation() -> None:
++    """Test full isolation between tenants across operations."""
++    svc = CoreService()
++    
++    # Tenant A: charge and refund
++    charge_a = svc.post_charge("tenant-a", 1000, "USD", "idem-charge-a")
++    svc.refund_entry("tenant-a", charge_a.record_id, 300, "idem-refund-a")
++    
++    # Tenant B: separate charge
++    svc.post_charge("tenant-b", 500, "USD", "idem-charge-b")
++    
++    # Verify isolation
++    balance_a = svc.get_tenant_balance("tenant-a", "USD")
++    balance_b = svc.get_tenant_balance("tenant-b", "USD")
++    
++    assert balance_a == 700
++    assert balance_b == 500
++    
++    # Verify records
++    all_records = svc.all_records()
++    assert len(all_records) == 3

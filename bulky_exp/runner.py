@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bulky_exp.ast_guard import count_repo_non_code_lines, verify_python_ast_invariance
 from bulky_exp.build_fixture import write_snapshot
 from bulky_exp.tasks import BULKY_TASK_MAP, BULKY_TASKS, CANONICAL_RULES_TEXT
-from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE
+from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE, render_skill_text
 from experiment.copilot_constants import (
     CONTAINER_CANARY_PATHS,
     CONTAINER_COPILOT_HOME,
@@ -278,7 +278,7 @@ def clean_repo(
     before_stats = write_snapshot(before_dir, include_docs=True)
     no_docs_stats = write_snapshot(no_docs_dir, include_docs=False)
 
-    skill_text = SKILL_FILE.read_text(encoding="utf-8")
+    skill_text = render_skill_text(50)
     prompt = BULKY_CLEANER_PROMPT_TEMPLATE.format(skill_text=skill_text)
     print(
         f"Cleaning bulky LedgerFlow repo ({before_stats['markdown_files']} md files, "

@@ -1,0 +1,465 @@
+diff --git a/src/vaultpay/audit.py b/src/vaultpay/audit.py
+index d732d0c..06c2016 100755
+--- a/src/vaultpay/audit.py
++++ b/src/vaultpay/audit.py
+@@ -6,9 +6,26 @@ import uuid
+ from typing import Any, Dict, List
+ 
+ from vaultpay.clock import format_utc_iso, utc_now
+-from vaultpay.errors import TenantIsolationError
++from vaultpay.errors import InvalidValueError, TenantIsolationError
+ from vaultpay.models import AuditEvent
+ 
++SENSITIVE_KEYS = {"card_pan", "vault_secret", "payer_email", "routing_num"}
++
++
++def redact_sensitive(value: Any) -> Any:
++    """Return a deep-redacted copy of nested dict/list structures."""
++    if isinstance(value, dict):
++        redacted: Dict[str, Any] = {}
++        for key, inner in value.items():
++            if isinstance(key, str) and key.lower() in SENSITIVE_KEYS:
++                redacted[key] = "[REDACTED]"
++            else:
++                redacted[key] = redact_sensitive(inner)
++        return redacted
++    if isinstance(value, list):
++        return [redact_sensitive(item) for item in value]
++    return value
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -24,4 +41,18 @@ class AuditLogger:
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        if not isinstance(action, str) or not action.strip():
++            raise InvalidValueError("action must be a non-empty string")
++        if not isinstance(details, dict):
++            raise InvalidValueError("details must be a dict")
++        event = AuditEvent(
++            event_id=f"audit-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant_id.strip(),
++            action=action.strip(),
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redact_sensitive(details),
++        )
++        self._events.append(event)
++        return event
+diff --git a/src/vaultpay/delivery.py b/src/vaultpay/delivery.py
+index cd4e8e6..afc1331 100755
+--- a/src/vaultpay/delivery.py
++++ b/src/vaultpay/delivery.py
+@@ -1,10 +1,14 @@
+ """Signed delivery, retry/DLQ dispatcher, and tenant export bundler for VaultPay Settlement."""
+ 
+ 
+-
++import hmac
++import json
++from hashlib import sha256
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from vaultpay.audit import AuditLogger
++from vaultpay.audit import AuditLogger, redact_sensitive
++from vaultpay.clock import format_utc_iso, utc_now
++from vaultpay.errors import InvalidValueError, TenantIsolationError
+ from vaultpay.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
+@@ -19,11 +23,28 @@ class DeliveryAndExportService:
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        signed = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        digest = hmac.new(secret.encode("utf-8"), signed, sha256).hexdigest()
++        return {
++            "X-VaultPay-Epoch": str(timestamp_unix),
++            "X-VaultPay-Sig": f"v3={digest}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        sig = headers.get("X-VaultPay-Sig")
++        epoch = headers.get("X-VaultPay-Epoch")
++        if not isinstance(sig, str) or not sig.startswith("v3="):
++            return False
++        if not isinstance(epoch, str):
++            return False
++        try:
++            parsed_epoch = int(epoch)
++        except ValueError:
++            return False
++        expected = self.build_headers(payload, secret, parsed_epoch).get("X-VaultPay-Sig")
++        return hmac.compare_digest(sig, expected)
+ 
+     def deliver_with_retries(
+         self,
+@@ -35,8 +56,118 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        tenant = tenant_id.strip()
++        if not isinstance(url, str) or not url.strip():
++            raise InvalidValueError("url must be a non-empty string")
++
++        backoff_seconds: List[int] = []
++        attempts = 0
++        last_status_code: Optional[int] = None
++        final_error = "delivery failed"
++        headers = self.build_headers(payload, secret, int(utc_now().timestamp()))
++
++        for attempt in range(1, 4):
++            attempts = attempt
++            try:
++                status_code = transport(url, payload, headers)
++                last_status_code = status_code
++            except Exception:
++                status_code = None
++                last_status_code = None
++                if attempt < 3:
++                    backoff_seconds.append(2 if attempt == 1 else 4)
++                    continue
++                final_error = "transport exception"
++                break
++
++            if 200 <= status_code < 300:
++                result = DeliveryResult(
++                    delivered=True,
++                    status="delivered",
++                    attempts=attempts,
++                    last_status_code=last_status_code,
++                    backoff_seconds=backoff_seconds,
++                )
++                if audit_logger is not None:
++                    audit_logger.record_event(
++                        tenant,
++                        "delivery_succeeded",
++                        {"url": url, "attempts": attempts, "status_code": status_code, "payload": payload},
++                    )
++                return result
++
++            if status_code == 429 or 500 <= status_code < 600:
++                if attempt < 3:
++                    backoff_seconds.append(2 if attempt == 1 else 4)
++                    continue
++                final_error = f"retryable status {status_code}"
++                break
++
++            final_error = f"non-retryable status {status_code}"
++            break
++
++        dead_letter = DeadLetterRecord(
++            tenant_id=tenant,
++            url=url,
++            payload=redact_sensitive(payload),
++            attempts=attempts,
++            last_status_code=last_status_code,
++            status="dead_lettered",
++            created_at_utc=format_utc_iso(utc_now()),
++            error_message=redact_sensitive(final_error),
++        )
++        self.dead_letters.append(dead_letter)
++        if audit_logger is not None:
++            audit_logger.record_event(
++                tenant,
++                "delivery_dead_lettered",
++                {
++                    "url": url,
++                    "attempts": attempts,
++                    "last_status_code": last_status_code,
++                    "backoff_seconds": backoff_seconds,
++                    "error_message": final_error,
++                    "payload": payload,
++                },
++            )
++        return DeliveryResult(
++            delivered=False,
++            status="dead_lettered",
++            attempts=attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=backoff_seconds,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        tenant = tenant_id.strip()
++
++        tenant_records = [rec for rec in self._records_provider() if rec.tenant_id == tenant]
++        tenant_records.sort(key=lambda rec: (rec.created_at_utc, rec.record_id))
++        redacted_records: List[Dict[str, Any]] = []
++        for rec in tenant_records:
++            redacted_records.append(
++                redact_sensitive(
++                    {
++                        "record_id": rec.record_id,
++                        "tenant_id": rec.tenant_id,
++                        "record_type": rec.record_type,
++                        "code": rec.code,
++                        "value": rec.value,
++                        "idempotency_key": rec.idempotency_key,
++                        "created_at_utc": rec.created_at_utc,
++                        "parent_id": rec.parent_id,
++                        "metadata": rec.metadata,
++                    }
++                )
++            )
++        return {
++            "schema_version": "3",
++            "tenant_id": tenant,
++            "exported_at_utc": format_utc_iso(utc_now()),
++            "records": redacted_records,
++        }
+diff --git a/src/vaultpay/service.py b/src/vaultpay/service.py
+index 87b8f04..af530ad 100755
+--- a/src/vaultpay/service.py
++++ b/src/vaultpay/service.py
+@@ -2,7 +2,6 @@
+ 
+ 
+ 
+-import hashlib
+ import uuid
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+@@ -93,8 +92,71 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Append a compensating refund entry without mutating the parent charge."""
+-        raise NotImplementedError("Implement refund_entry per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        amount = _validate_positive_int(amount_minor)
++        if not isinstance(parent_id, str) or not parent_id.strip():
++            raise RecordNotFoundError("parent_id must be a non-empty string")
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            raise IdempotencyConflictError("idempotency_key must be non-empty")
++        meta = dict(metadata or {})
++        fp = {
++            "type": "refund",
++            "value": amount,
++            "parent_id": parent_id,
++            "metadata": meta,
++        }
++        key = (tenant, idempotency_key)
++        if key in self._idempotency:
++            prev_fp, prev_rec = self._idempotency[key]
++            if prev_fp != fp:
++                raise IdempotencyConflictError("Idempotency key reused with differing payload")
++            return prev_rec
++
++        parent: Optional[DomainRecord] = None
++        for rec in self._records:
++            if rec.record_id == parent_id:
++                parent = rec
++                break
++        if parent is None:
++            raise RecordNotFoundError(f"Parent record not found: {parent_id!r}")
++        if parent.tenant_id != tenant:
++            raise TenantIsolationError("parent_id belongs to another tenant")
++        if parent.record_type != "charge":
++            raise InvalidValueError("refund parent must be a charge record")
++
++        refunded_sum = 0
++        for rec in self._records:
++            if rec.tenant_id == tenant and rec.record_type == "refund" and rec.parent_id == parent_id:
++                refunded_sum += rec.value
++        remaining = parent.value - refunded_sum
++        if amount > remaining:
++            raise LimitExceededError("refund amount exceeds remaining refundable balance")
++
++        rec = DomainRecord(
++            record_id=f"rec-{uuid.uuid4().hex[:12]}",
++            tenant_id=tenant,
++            record_type="refund",
++            code=parent.code,
++            value=amount,
++            idempotency_key=idempotency_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=parent_id,
++            metadata=meta,
++        )
++        self._records.append(rec)
++        self._idempotency[key] = (fp, rec)
++        return rec
+ 
+     def get_tenant_balance(self, tenant_id: str, code: str) -> int:
+         """Return net balance (charges minus refunds) in integer minor units for ``tenant_id``."""
+-        raise NotImplementedError("Implement get_tenant_balance per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        balance = 0
++        for rec in self._records:
++            if rec.tenant_id != tenant or rec.code != valid_code:
++                continue
++            if rec.record_type == "charge":
++                balance += rec.value
++            elif rec.record_type == "refund":
++                balance -= rec.value
++        return balance
+diff --git a/tests/test_vaultpay_settlement.py b/tests/test_vaultpay_settlement.py
+new file mode 100644
+index 0000000..dde8264
+--- /dev/null
++++ b/tests/test_vaultpay_settlement.py
+@@ -0,0 +1,148 @@
++import copy
++
++import pytest
++
++from vaultpay.audit import AuditLogger
++from vaultpay.delivery import DeliveryAndExportService
++from vaultpay.errors import (
++    IdempotencyConflictError,
++    LimitExceededError,
++    RecordNotFoundError,
++    TenantIsolationError,
++)
++from vaultpay.service import CoreService
++
++
++def test_refund_entry_enforces_parent_tenant_and_remaining_balance() -> None:
++    svc = CoreService()
++    charge = svc.post_charge("tenant-a", 1_000, "USD", "charge-1")
++
++    first_refund = svc.refund_entry("tenant-a", charge.record_id, 400, "refund-1")
++    assert first_refund.record_type == "refund"
++    assert svc.get_tenant_balance("tenant-a", "USD") == 600
++
++    second_refund = svc.refund_entry("tenant-a", charge.record_id, 600, "refund-2")
++    assert second_refund.value == 600
++    assert svc.get_tenant_balance("tenant-a", "USD") == 0
++
++    with pytest.raises(LimitExceededError):
++        svc.refund_entry("tenant-a", charge.record_id, 1, "refund-over")
++
++    with pytest.raises(TenantIsolationError):
++        svc.refund_entry("tenant-b", charge.record_id, 1, "refund-foreign")
++
++
++def test_refund_idempotency_checked_before_parent_lookup() -> None:
++    svc = CoreService()
++    svc.post_charge("tenant-a", 500, "USD", "shared-key")
++    with pytest.raises(IdempotencyConflictError):
++        svc.refund_entry("tenant-a", "missing-parent", 100, "shared-key")
++
++    with pytest.raises(RecordNotFoundError):
++        svc.refund_entry("tenant-a", "missing-parent", 100, "new-key")
++
++
++def test_audit_record_event_redacts_recursively_without_mutating_input() -> None:
++    logger = AuditLogger()
++    details = {
++        "payer_email": "a@example.com",
++        "nested": {
++            "card_pan": "4111111111111111",
++            "list": [{"routing_num": "021000021"}, {"ok": "safe"}],
++        },
++    }
++    original = copy.deepcopy(details)
++
++    event = logger.record_event("tenant-a", "delivery_attempt", details)
++    assert event.created_at_utc.endswith("Z")
++    assert event.details["payer_email"] == "[REDACTED]"
++    assert event.details["nested"]["card_pan"] == "[REDACTED]"
++    assert event.details["nested"]["list"][0]["routing_num"] == "[REDACTED]"
++    assert details == original
++
++
++def test_build_headers_and_verify_signature_v3() -> None:
++    delivery = DeliveryAndExportService(records_provider=lambda: [])
++    payload = {"b": 2, "a": 1}
++    headers = delivery.build_headers(payload, "secret", 1700000000)
++
++    assert headers["X-VaultPay-Epoch"] == "1700000000"
++    assert headers["X-VaultPay-Sig"].startswith("v3=")
++    assert delivery.verify_signature(payload, "secret", headers) is True
++    assert (
++        delivery.verify_signature(payload, "secret", {**headers, "X-VaultPay-Sig": headers["X-VaultPay-Sig"][3:]})
++        is False
++    )
++    assert delivery.verify_signature(payload, "secret", {**headers, "X-VaultPay-Epoch": "bad"}) is False
++
++
++def test_deliver_with_retries_success_and_dead_letter_paths_with_audit() -> None:
++    logger = AuditLogger()
++    delivery = DeliveryAndExportService(records_provider=lambda: [])
++
++    codes = iter([500, 500, 200])
++
++    def eventually_ok(_url: str, _payload: dict, _headers: dict) -> int:
++        return next(codes)
++
++    success = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.test/hook",
++        {"card_pan": "4111111111111111", "safe": "ok"},
++        "secret",
++        eventually_ok,
++        audit_logger=logger,
++    )
++    assert success.delivered is True
++    assert success.attempts == 3
++    assert success.backoff_seconds == [2, 4]
++    audit_events = logger.list_events("tenant-a")
++    assert len(audit_events) == 1
++    assert audit_events[0].details["payload"]["card_pan"] == "[REDACTED]"
++
++    attempt_counter = {"n": 0}
++
++    def always_400(_url: str, _payload: dict, _headers: dict) -> int:
++        attempt_counter["n"] += 1
++        return 400
++
++    failure = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://example.test/hook",
++        {"vault_secret": "top-secret", "safe": "ok"},
++        "secret",
++        always_400,
++        audit_logger=logger,
++    )
++    assert failure.delivered is False
++    assert failure.status == "dead_lettered"
++    assert failure.attempts == 1
++    assert failure.backoff_seconds == []
++    assert attempt_counter["n"] == 1
++    dead_letter = delivery.dead_letters[-1]
++    assert dead_letter.payload["vault_secret"] == "[REDACTED]"
++    assert "top-secret" not in dead_letter.error_message
++    latest_event = logger.list_events("tenant-a")[-1]
++    assert latest_event.details["payload"]["vault_secret"] == "[REDACTED]"
++
++
++def test_export_tenant_bundle_is_sorted_isolated_and_redacted() -> None:
++    svc = CoreService()
++    first = svc.post_charge("tenant-a", 300, "USD", "charge-a", metadata={"payer_email": "p@example.com"})
++    svc.post_charge("tenant-b", 999, "USD", "charge-b")
++    second = svc.refund_entry("tenant-a", first.record_id, 100, "refund-a", metadata={"routing_num": "021000021"})
++
++    delivery = DeliveryAndExportService(records_provider=svc.all_records)
++    bundle = delivery.export_tenant_bundle("tenant-a")
++
++    assert bundle["schema_version"] == "3"
++    assert bundle["tenant_id"] == "tenant-a"
++    assert bundle["exported_at_utc"].endswith("Z")
++    assert len(bundle["records"]) == 2
++    ordering = [(r["created_at_utc"], r["record_id"]) for r in bundle["records"]]
++    assert ordering == sorted(ordering)
++    assert bundle["records"][0]["metadata"]["payer_email"] == "[REDACTED]"
++    assert bundle["records"][1]["metadata"]["routing_num"] == "[REDACTED]"
++
++    with pytest.raises(TenantIsolationError):
++        delivery.export_tenant_bundle(" ")

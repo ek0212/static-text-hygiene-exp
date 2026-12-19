@@ -279,7 +279,7 @@ def build_fig1_pipeline(out_path: Path) -> None:
         2.12,
         1.78,
         "static-text-hygiene",
-        "Agent skill applied at\n3 line-cut targets:\n2x (40-60% cut)\n5x (72-86% cut)\n10x (86-96% cut)",
+        "Skill with X% cap\nsubstituted per pass:\n2x (X=50%)\n5x (X=80%)\n10x (X=90%)",
         facecolor="#EEF5FA",
         edgecolor=COLOR_BLUE,
         lw=0.95,
@@ -302,8 +302,8 @@ def build_fig1_pipeline(out_path: Path) -> None:
         0.74,
         1.86,
         1.78,
-        "Docker solver",
-        "claude-opus-5.5\n(high effort)\n60 tasks x 4 arms\n= 240 isolated runs\nNo host mounts",
+        "Docker solvers",
+        "240 single-module\n(Opus 5.5) + 156\nhard 3-module runs\n(4 model tiers)\n= 396 isolated runs",
         facecolor="#FFFFFF",
     )
 
@@ -740,8 +740,230 @@ def build_fig4_cases(
     plt.close(fig)
 
 
+def load_hard_suite_data() -> Tuple[Dict[str, List[Dict]], List[Tuple[str, float, float, float]]]:
+    """Load the 120-run Codex hard stress test and 4-model cross-tier ladder.
+
+    Returns:
+        Tuple ``(codex_by_arm, model_ladder)`` where ``model_ladder`` contains
+        ``(short_label, before_contract_pct, cleaned5x_contract_pct, tok_change_pct)``.
+    """
+    hard_root = RESULTS_DIR / "bulky_v2_hard"
+    codex_full = json.loads(
+        (hard_root / "gpt-5.3-codex__medium" / "eval_full.json").read_text(encoding="utf-8")
+    )
+    codex_by_arm: Dict[str, List[Dict]] = {a: [] for a in ARMS}
+    for row in codex_full["runs"]:
+        codex_by_arm[row["arm"]].append(row)
+
+    ladder_specs = [
+        ("claude-haiku-4.5__default", "Haiku 4.5\n(fast)"),
+        ("gpt-5.3-codex__medium", "Codex 5.3\n(medium)"),
+        ("claude-sonnet-5__medium", "Sonnet 5\n(medium)"),
+        ("claude-opus-5.5__high", "Opus 5.5\n(high)"),
+    ]
+    model_ladder: List[Tuple[str, float, float, float]] = []
+    for slug, label in ladder_specs:
+        pilot = json.loads((hard_root / slug / "eval_pilot.json").read_text(encoding="utf-8"))
+        b_rows = [r for r in pilot["runs"] if r["arm"] == "before"]
+        c_rows = [r for r in pilot["runs"] if r["arm"] == "cleaned_5x"]
+        b_pct = 100.0 * sum(r["tests_passed"] for r in b_rows) / sum(r["tests_total"] for r in b_rows)
+        c_pct = 100.0 * sum(r["tests_passed"] for r in c_rows) / sum(r["tests_total"] for r in c_rows)
+        b_tok = statistics.mean(r["prompt_tokens"] for r in b_rows)
+        c_tok = statistics.mean(r["prompt_tokens"] for r in c_rows)
+        tok_pct = 100.0 * (c_tok - b_tok) / b_tok
+        model_ladder.append((label, b_pct, c_pct, tok_pct))
+
+    return codex_by_arm, model_ladder
+
+
+def build_fig5_hard_stress(out_path: Path) -> None:
+    """Create Figure 5: Non-ceiling hard cross-module stress test across compression and models.
+
+    Args:
+        out_path: Destination vector PDF path.
+    """
+    codex_by_arm, model_ladder = load_hard_suite_data()
+    fig, axes = plt.subplots(
+        1, 2, figsize=(6.8, 2.70), gridspec_kw={"width_ratios": [1.04, 1.06]}
+    )
+    plt.subplots_adjust(wspace=0.28, top=0.77, bottom=0.18)
+
+    # ------------------------------------------------------------------
+    # Panel A: 30-repo x 4-arm hard 3-module suite (gpt-5.3-codex, N=120)
+    # ------------------------------------------------------------------
+    ax = axes[0]
+    x = np.arange(len(ARMS))
+    w = 0.36
+    full_pcts: List[float] = []
+    contract_pcts: List[float] = []
+    tok_means: List[float] = []
+    for arm in ARMS:
+        rows = codex_by_arm[arm]
+        full_pcts.append(100.0 * sum(1 for r in rows if r["passed"]) / len(rows))
+        contract_pcts.append(
+            100.0 * sum(r["tests_passed"] for r in rows) / sum(r["tests_total"] for r in rows)
+        )
+        tok_means.append(statistics.mean(r["prompt_tokens"] for r in rows))
+
+    bars_full = ax.bar(
+        x - w / 2,
+        full_pcts,
+        width=w,
+        color=COLOR_BLUE,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        label="Full 3-module pass (30)",
+        zorder=3,
+    )
+    bars_con = ax.bar(
+        x + w / 2,
+        contract_pcts,
+        width=w,
+        color=COLOR_TEAL,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        hatch="//",
+        label="Contract checks (240/arm)",
+        zorder=3,
+    )
+    for bar, val in zip(bars_full, full_pcts):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2 - 0.02,
+            val + 2.0,
+            f"{val:.0f}%",
+            ha="center",
+            va="bottom",
+            fontsize=6.4,
+            color=COLOR_BLACK,
+        )
+    for bar, val in zip(bars_con, contract_pcts):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2 + 0.02,
+            val + 2.0,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=6.4,
+            color=COLOR_BLACK,
+        )
+
+    base_tok = tok_means[0]
+    xtick_labels = [
+        f"{ARM_SHORT[a]}\n({tok_means[i]/1000:.1f}k)"
+        if i == 0
+        else f"{ARM_SHORT[a]}\n({100*(tok_means[i]-base_tok)/base_tok:.0f}% tok)"
+        for i, a in enumerate(ARMS)
+    ]
+    ax.set_xticks(x)
+    ax.set_xticklabels(xtick_labels, fontsize=6.8)
+    ax.set_ylabel("Pass rate (%)")
+    ax.set_ylim(0, 114)
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.set_title("(a) Hard 3-module suite (Codex 5.3, N=120)", pad=22)
+    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=2,
+        handlelength=1.2,
+        columnspacing=0.8,
+        borderpad=0.28,
+        fontsize=6.3,
+    )
+
+    # ------------------------------------------------------------------
+    # Panel B: 4-model cross-tier ladder (6 stratified repos, 48 contracts)
+    # ------------------------------------------------------------------
+    ax = axes[1]
+    xm = np.arange(len(model_ladder))
+    wm = 0.36
+    b_vals = [row[1] for row in model_ladder]
+    c_vals = [row[2] for row in model_ladder]
+
+    bars_b = ax.bar(
+        xm - wm / 2,
+        b_vals,
+        width=wm,
+        color=COLOR_ORANGE,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        label="1.0x (Uncleaned)",
+        zorder=3,
+    )
+    bars_c = ax.bar(
+        xm + wm / 2,
+        c_vals,
+        width=wm,
+        color=COLOR_TEAL,
+        edgecolor=COLOR_BLACK,
+        linewidth=0.6,
+        hatch="//",
+        label="5.66x (Cleaned)",
+        zorder=3,
+    )
+
+    def _fmt_pct(val: float) -> str:
+        return "100%" if val >= 99.95 else f"{val:.1f}%"
+
+    for idx, (bv, cv) in enumerate(zip(b_vals, c_vals)):
+        ax.text(
+            bars_b[idx].get_x() + wm / 2 - 0.03,
+            bv + 1.8,
+            _fmt_pct(bv),
+            ha="center",
+            va="bottom",
+            fontsize=6.1,
+            color=COLOR_BLACK,
+        )
+        ax.text(
+            bars_c[idx].get_x() + wm / 2 + 0.03,
+            cv + 1.8,
+            _fmt_pct(cv),
+            ha="center",
+            va="bottom",
+            fontsize=6.1,
+            color=COLOR_BLACK,
+        )
+        gain = cv - bv
+        if gain > 0.5:
+            ax.text(
+                xm[idx],
+                max(bv, cv) + 11.5,
+                f"+{gain:.1f} pp",
+                ha="center",
+                va="bottom",
+                fontsize=6.4,
+                fontweight="bold",
+                color=COLOR_BLUE,
+            )
+
+    ax.set_xticks(xm)
+    ax.set_xticklabels([row[0] for row in model_ladder], fontsize=6.7)
+    ax.set_ylabel("Contract pass rate (%)")
+    ax.set_ylim(0, 124)
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.set_title("(b) Cross-model ladder (6 repos, 48 checks)", pad=22)
+    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=2,
+        handlelength=1.2,
+        columnspacing=0.9,
+        borderpad=0.28,
+        fontsize=6.3,
+    )
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
 def main() -> None:
-    """Generate all four vector PDF figures and print verification paths."""
+    """Generate all five vector PDF figures and print verification paths."""
     configure_matplotlib()
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     curve_entries, runs_by_arm = load_experiment_data()
@@ -751,6 +973,7 @@ def main() -> None:
         ("fig2_frontier.pdf", lambda p: build_fig2_frontier(curve_entries, runs_by_arm, p)),
         ("fig3_tiers.pdf", lambda p: build_fig3_tiers(runs_by_arm, p)),
         ("fig4_cases.pdf", lambda p: build_fig4_cases(runs_by_arm, p)),
+        ("fig5_hard_stress.pdf", lambda p: build_fig5_hard_stress(p)),
     ]
     for filename, builder in outputs:
         dest = FIGURES_DIR / filename

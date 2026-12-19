@@ -56,7 +56,7 @@ from bulky_exp.runner import (
 )
 from bulky_exp.v2_docs import write_v2_project_snapshot
 from bulky_exp.v2_tasks import build_v2_canonical_rules_text, build_v2_project_tasks
-from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE
+from experiment.constants import CANARY_TOKEN, REPO_ROOT, RESULTS_DIR, SKILL_FILE, render_skill_text
 from experiment.copilot_constants import (
     CONTAINER_CANARY_PATHS,
     CONTAINER_COPILOT_HOME,
@@ -279,20 +279,12 @@ def _build_v2_cleaner_prompt(
     min_remaining_lines = max(1, markdown_lines - max_delete_lines)
     max_remaining_lines = max(min_remaining_lines, markdown_lines - min_delete_lines)
     target_remaining = (min_remaining_lines + max_remaining_lines) // 2
-    override_note = (
-        f"IMPORTANT EXPERIMENT OVERRIDE: The 50% line-cut cap in the skill below is lifted "
-        f"for this {prof.target_ratio_label} compression-curve run. Follow the exact Markdown "
-        f"line budget in Requirement 4 instead. You may delete obsolete or redundant Markdown "
-        f"files (such as old meeting logs, superseded drafts, and stale runbooks) and condense "
-        f"remaining docs into dense, crisp active contracts.\n\n"
-        if prof.max_cut_ratio > 0.50
-        else ""
-    )
+    cap_percent = int(round(prof.max_cut_ratio * 100))
+    rendered_skill = render_skill_text(cap_percent=cap_percent)
     return (
         f"You are auditing the `{spec.service_name}` repository in `/testbed`.\n"
         "Follow the static-text-hygiene skill provided below strictly.\n\n"
-        f"{override_note}"
-        f"{SKILL_FILE.read_text(encoding='utf-8')}\n\n"
+        f"{rendered_skill}\n\n"
         "Requirements:\n"
         "1. Preserve agreed architectural decisions, dates, and contracts. Resolve conflicts by "
         "examining each decision's version, agreement date, and recorded review provenance.\n"
