@@ -1,8 +1,10 @@
 """Generate publication-grade vector PDF figures for the Static Text Hygiene paper.
 
-Reads raw experimental outputs from ``results/``, ``output/bulky-v2/``, and
-``bulky_v2_treatments/`` so every plotted value is derived directly from
-verified benchmark artifacts rather than hardcoded approximations.
+Reads exclusively from the unified 1,080-run 3-model parity dataset
+(``results/parity_3model_medium_summary.json``) and frozen snapshot metadata
+(``bulky_v2_treatments/v2_manifest.json``) so every plotted value is derived
+from symmetric ``medium``-effort runs across ``gpt-5.3-codex``,
+``claude-opus-5.5``, and ``gemini-4-neon``.
 
 Watermark: Eve Kazarian
 """
@@ -10,11 +12,10 @@ Watermark: Eve Kazarian
 from __future__ import annotations
 
 import json
-import random
 import statistics
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -31,1323 +32,886 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bulky_exp.corpus_specs import CORPUS_30_SPECS
-from bulky_exp.v2_runner import V2_PILOT_PROJECTS
+
 RESULTS_DIR = REPO_ROOT / "results"
-OUTPUT_DIR = REPO_ROOT / "output" / "bulky-v2" / "claude-opus-5.5__high"
 TREATMENTS_DIR = REPO_ROOT / "bulky_v2_treatments"
 FIGURES_DIR = REPO_ROOT / "paper" / "figures"
+PARITY_SUMMARY_PATH = RESULTS_DIR / "parity_3model_medium_summary.json"
+MANIFEST_PATH = TREATMENTS_DIR / "v2_manifest.json"
 
 ARMS: Tuple[str, ...] = ("before", "cleaned_2x", "cleaned_5x", "cleaned_10x")
 ARM_LABELS: Dict[str, str] = {
-    "before": "1.0x\n(Before)",
-    "cleaned_2x": "2.08x\n(2x)",
-    "cleaned_5x": "5.66x\n(5x)",
-    "cleaned_10x": "13.90x\n(10x)",
+    "before": "Before\n(1.0x)",
+    "cleaned_2x": "Light clean\n(2.1x)",
+    "cleaned_5x": "Medium clean\n(5.7x)",
+    "cleaned_10x": "Deep clean\n(14.2x)",
 }
 ARM_SHORT: Dict[str, str] = {
-    "before": "1.0x",
-    "cleaned_2x": "2.08x",
-    "cleaned_5x": "5.66x",
-    "cleaned_10x": "13.90x",
+    "before": "Before",
+    "cleaned_2x": "2x",
+    "cleaned_5x": "5x",
+    "cleaned_10x": "10x",
+}
+
+MODELS: Tuple[str, ...] = ("gpt-5.3-codex", "claude-opus-5.5", "gemini-4-neon")
+MODEL_META: Dict[str, Tuple[str, str, str, str]] = {
+    "gpt-5.3-codex": ("GPT-5.3-Codex (OpenAI)", "#D55E00", "-", "s"),
+    "claude-opus-5.5": ("Claude Opus 5.5 (Anthropic)", "#0072B2", "-", "o"),
+    "gemini-4-neon": ("Gemini 4 Neon (Google)", "#009E73", "-", "^"),
+}
+MODEL_SHORT: Dict[str, str] = {
+    "gpt-5.3-codex": "GPT-5.3-Codex",
+    "claude-opus-5.5": "Claude Opus 5.5",
+    "gemini-4-neon": "Gemini 4 Neon",
 }
 
 TIERS: Tuple[str, ...] = ("medium", "heavy", "extreme")
 TIER_META: Dict[str, Tuple[str, str, str, str]] = {
-    # label, color (Okabe-Ito), linestyle, marker
-    "medium": ("Medium (337 lines)", "#0072B2", ":", "o"),
-    "heavy": ("Heavy (1,057 lines)", "#E69F00", "--", "s"),
-    "extreme": ("Extreme (2,833 lines)", "#D55E00", "-", "^"),
+    "medium": ("Medium clutter (337 lines)", "#0072B2", ":", "o"),
+    "heavy": ("Heavy clutter (1,057 lines)", "#E69F00", "--", "s"),
+    "extreme": ("Extreme clutter (2,833 lines)", "#D55E00", "-", "^"),
 }
 
 ARCHETYPE_ORDER: Tuple[str, ...] = (
+    "ledger",
+    "webhook",
     "audit_export",
     "inventory",
-    "ledger",
     "ratelimit",
-    "webhook",
     "flags",
 )
 ARCHETYPE_LABELS: Dict[str, str] = {
+    "ledger": "Ledger",
+    "webhook": "Webhook",
     "audit_export": "Audit export",
     "inventory": "Inventory",
-    "ledger": "Ledger",
     "ratelimit": "Rate limit",
-    "webhook": "Webhook",
     "flags": "Feature flags",
 }
 
 COLOR_BLACK = "#000000"
 COLOR_GRAY = "#595959"
-COLOR_LIGHT_GRAY = "#D9D9D9"
 COLOR_BLUE = "#0072B2"
 COLOR_TEAL = "#009E73"
 COLOR_ORANGE = "#D55E00"
 COLOR_AMBER = "#E69F00"
-COLOR_SLATE = "#4D4D4D"
 
 
-def configure_matplotlib() -> None:
-    """Apply conservative academic figure typography and pure-black styling."""
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def configure_style() -> None:
+    """Configure matplotlib defaults for crisp academic vector figures."""
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
-            "font.size": 8.0,
-            "axes.titlesize": 8.5,
-            "axes.titleweight": "normal",
-            "axes.labelsize": 8.0,
+            "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+            "font.size": 9.0,
+            "axes.titlesize": 10.0,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 9.0,
+            "xtick.labelsize": 8.3,
+            "ytick.labelsize": 8.3,
+            "legend.fontsize": 8.0,
             "axes.edgecolor": COLOR_BLACK,
-            "axes.linewidth": 0.7,
-            "axes.labelcolor": COLOR_BLACK,
-            "xtick.labelsize": 7.5,
-            "ytick.labelsize": 7.5,
+            "axes.linewidth": 0.8,
             "xtick.color": COLOR_BLACK,
             "ytick.color": COLOR_BLACK,
-            "xtick.major.width": 0.65,
-            "ytick.major.width": 0.65,
-            "legend.fontsize": 7.2,
-            "legend.frameon": True,
-            "legend.edgecolor": COLOR_BLACK,
-            "legend.facecolor": "white",
+            "text.color": COLOR_BLACK,
             "pdf.fonttype": 42,
             "ps.fonttype": 42,
             "savefig.bbox": "tight",
-            "savefig.pad_inches": 0.04,
+            "savefig.pad_inches": 0.06,
         }
     )
 
 
-def load_experiment_data() -> Tuple[List[Dict], Dict[str, Dict[str, Dict]]]:
-    """Load summary curve JSON and all 240 per-task solver and eval records.
+def load_data() -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
+    """Load the unified 3-model parity summary and frozen snapshot manifest.
 
     Returns:
-        Tuple of ``(curve_entries, runs_by_arm)`` where ``runs_by_arm`` maps
-        ``arm -> instance_id -> merged_record``.
+        Tuple of (parity summary dict, manifest rows grouped by cleanup arm).
     """
-    curve_entries: List[Dict] = json.loads(
-        (RESULTS_DIR / "distillation_v2_all30_curve.json").read_text(encoding="utf-8")
-    )
-    eval_rows: List[Dict] = json.loads(
-        (RESULTS_DIR / "bulky-v2_claude-opus-5.5__high_eval.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    eval_map = {(r["arm"], r["instance_id"]): r for r in eval_rows}
-
-    runs_by_arm: Dict[str, Dict[str, Dict]] = {arm: {} for arm in ARMS}
-    for arm in ARMS:
-        for res_path in sorted((OUTPUT_DIR / arm).glob("*/result.json")):
-            rec = json.loads(res_path.read_text(encoding="utf-8"))
-            ev = eval_map[(arm, rec["instance_id"])]
-            rec["passed"] = bool(ev["passed"])
-            rec["total_tokens"] = int(rec["prompt_tokens"]) + int(rec["output_tokens"])
-            runs_by_arm[arm][rec["instance_id"]] = rec
-    return curve_entries, runs_by_arm
+    summary = json.loads(PARITY_SUMMARY_PATH.read_text(encoding="utf-8"))
+    manifest_rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    by_arm: Dict[str, List[Dict[str, Any]]] = {}
+    for row in manifest_rows:
+        arm = row.get("arm", "cleaned")
+        by_arm.setdefault(arm, []).append(row)
+    return summary, by_arm
 
 
-def bootstrap_mean_ci(
-    values: Sequence[float], n_boot: int = 10000, seed: int = 42
-) -> Tuple[float, float, float]:
-    """Compute sample mean and percentile 95% bootstrap confidence interval.
+def clean_axes(ax: plt.Axes, grid_axis: str = "y") -> None:
+    """Apply clean publication styling to an axes object.
 
     Args:
-        values: Numeric observations.
-        n_boot: Number of bootstrap resamples.
-        seed: Deterministic random seed.
-
-    Returns:
-        Tuple ``(mean, ci_low, ci_high)``.
+        ax: Target matplotlib axes.
+        grid_axis: Axis for faint reference grid lines ('x', 'y', 'both', or 'none').
     """
-    vals = list(values)
-    mean_val = statistics.mean(vals)
-    rng = random.Random(seed)
-    k = len(vals)
-    draws = sorted(
-        sum(vals[rng.randrange(k)] for _ in range(k)) / k for _ in range(n_boot)
-    )
-    return mean_val, draws[int(0.025 * n_boot)], draws[int(0.975 * n_boot)]
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color(COLOR_BLACK)
+    ax.spines["bottom"].set_color(COLOR_BLACK)
+    if grid_axis in ("x", "y", "both"):
+        ax.grid(axis=grid_axis, linestyle=":", linewidth=0.6, color="#BFBFBF", alpha=0.85)
+        ax.set_axisbelow(True)
 
 
-def load_safereport_composition() -> Dict[str, Tuple[int, int]]:
-    """Count active documentation lines vs. meeting-note lines for p15_safereport.
-
-    Returns:
-        Mapping ``arm -> (active_lines, meeting_note_lines)``.
-    """
-    result: Dict[str, Tuple[int, int]] = {}
-    for arm in ARMS:
-        repo_dir = TREATMENTS_DIR / "p15_safereport" / arm
-        active_lines = 0
-        note_lines = 0
-        for md_file in repo_dir.rglob("*.md"):
-            rel = str(md_file.relative_to(repo_dir)).replace("\\", "/").lower()
-            n_lines = len(md_file.read_text(encoding="utf-8").splitlines())
-            if "meeting" in rel or "notes" in rel or "minutes" in rel:
-                note_lines += n_lines
-            else:
-                active_lines += n_lines
-        result[arm] = (active_lines, note_lines)
-    return result
-
-
-def build_fig1_pipeline(out_path: Path) -> None:
-    """Create Figure 1: Experimental pipeline and isolation architecture.
+def save_pdf(fig: plt.Figure, filename: str) -> Path:
+    """Save figure as cropped vector PDF under ``paper/figures/``.
 
     Args:
-        out_path: Destination vector PDF path.
+        fig: Matplotlib figure to export.
+        filename: Output PDF file name.
+
+    Returns:
+        Absolute path to the written PDF file.
     """
-    fig, ax = plt.subplots(figsize=(6.8, 2.05))
-    ax.set_xlim(0.0, 10.8)
-    ax.set_ylim(-0.08, 2.95)
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    out = FIGURES_DIR / filename
+    fig.savefig(out, format="pdf", bbox_inches="tight", pad_inches=0.06)
+    plt.close(fig)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Figure 1: Pipeline Diagram (Unified 3-Model Parity)
+# ---------------------------------------------------------------------------
+
+
+def build_fig1_pipeline() -> Path:
+    """Build Figure 1: 4-stage unified 3-model parity experimental pipeline.
+
+    Returns:
+        Path to ``fig1_pipeline.pdf``.
+    """
+    fig, ax = plt.subplots(figsize=(8.6, 2.42))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 32)
     ax.axis("off")
 
-    def draw_box(
-        x: float,
-        y: float,
-        w: float,
-        h: float,
-        title: str,
-        body: str,
-        facecolor: str = "#FFFFFF",
-        edgecolor: str = COLOR_BLACK,
-        lw: float = 0.85,
-        linestyle: str = "-",
-    ) -> None:
-        rect = patches.Rectangle(
-            (x, y),
+    boxes = [
+        (
+            0.8,
+            22.4,
+            "#FFF4EC",
+            COLOR_ORANGE,
+            "1. 30 Messy Repos",
+            "6 service types x 5 repos\n"
+            "3 starting clutter tiers:\n"
+            "337 / 1,057 / 2,833 lines\n"
+            "Old traps + live rules\n"
+            "(1,409 avg doc lines)",
+        ),
+        (
+            26.0,
+            22.6,
+            "#EEF6FB",
+            COLOR_BLUE,
+            "2. One-Time Cleanup",
+            "Run static-text-hygiene\n"
+            "at 3 line-cut caps:\n"
+            "2x (676), 5x (248), 10x (99)\n"
+            "Automated safety gates:\n"
+            "0 code edits, tests pass",
+        ),
+        (
+            51.4,
+            22.6,
+            "#EEF9F5",
+            COLOR_TEAL,
+            "3. Three Equal Models",
+            "Uniform medium effort:\n"
+            "- GPT-5.3-Codex (360)\n"
+            "- Claude Opus 5.5 (360)\n"
+            "- Gemini 4 Neon (360)\n"
+            "1,080 Docker runs total",
+        ),
+        (
+            76.8,
+            22.4,
+            "#F5F5F5",
+            COLOR_BLACK,
+            "4. Offline Grading",
+            "No internet sandbox\n"
+            "Per model & doc arm:\n"
+            "- 60 std tasks (t1, t2)\n"
+            "- 30 hard 3-file (t3)\n"
+            "Hidden tests + stats",
+        ),
+    ]
+
+    for x, w, fc, ec, title, body in boxes:
+        rect = patches.FancyBboxPatch(
+            (x, 4.2),
             w,
-            h,
-            facecolor=facecolor,
-            edgecolor=edgecolor,
-            linewidth=lw,
-            linestyle=linestyle,
-            zorder=2,
+            24.0,
+            boxstyle="round,pad=0.35,rounding_size=0.8",
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=1.2,
         )
         ax.add_patch(rect)
+        ax.text(x + w / 2.0, 26.0, title, ha="center", va="top", fontsize=8.4, fontweight="bold", color=COLOR_BLACK)
+        ax.plot([x + 0.9, x + w - 0.9], [22.6, 22.6], color=ec, linewidth=0.7, alpha=0.65)
         ax.text(
-            x + w / 2.0,
-            y + h - 0.20,
-            title,
-            ha="center",
+            x + 0.9,
+            21.3,
+            body,
+            ha="left",
             va="top",
             fontsize=7.3,
-            fontweight="bold",
             color=COLOR_BLACK,
-            zorder=3,
-        )
-        ax.text(
-            x + w / 2.0,
-            y + h - 0.52,
-            body,
-            ha="center",
-            va="top",
-            fontsize=6.5,
-            color=COLOR_BLACK,
-            linespacing=1.28,
-            zorder=3,
+            linespacing=1.38,
         )
 
-    def draw_arrow(x0: float, y0: float, x1: float, y1: float) -> None:
+    for x_start, x_end in ((23.3, 25.9), (48.7, 51.3), (74.1, 76.7)):
         ax.annotate(
             "",
-            xy=(x1, y1),
-            xytext=(x0, y0),
-            arrowprops=dict(
-                arrowstyle="-|>",
-                color=COLOR_BLACK,
-                lw=0.85,
-                mutation_scale=9.0,
-                shrinkA=0,
-                shrinkB=0,
-            ),
-            zorder=4,
+            xy=(x_end, 16.2),
+            xytext=(x_start, 16.2),
+            arrowprops=dict(arrowstyle="-|>,head_width=0.26,head_length=0.42", color=COLOR_BLACK, lw=1.2),
         )
 
-    # Top grouping phase labels
-    ax.text(1.08, 2.74, "Benchmark corpus", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
-    ax.text(4.52, 2.74, "Stage 1: Offline static-text distillation (1x per repo)", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
-    ax.text(8.86, 2.74, "Stage 2: Paired isolated evaluation", ha="center", va="center", fontsize=7.0, color=COLOR_GRAY)
-
-    # Main row boxes with generous internal padding
-    draw_box(
-        0.08,
-        0.74,
-        2.00,
-        1.78,
-        "30 Python repos",
-        "6 service archetypes\n3 bloat tiers\n42,270 MD lines\n390 active facts\n120 stale rules",
-        facecolor="#F7F7F7",
-    )
-
-    draw_box(
-        2.40,
-        0.74,
-        2.12,
-        1.78,
-        "static-text-hygiene",
-        "Skill with X% cap\nsubstituted per pass:\n2x (X=50%)\n5x (X=80%)\n10x (X=90%)",
-        facecolor="#EEF5FA",
-        edgecolor=COLOR_BLUE,
-        lw=0.95,
-    )
-
-    draw_box(
-        4.84,
-        0.74,
-        1.80,
-        1.78,
-        "Safety gates",
-        "1. Python AST\n    invariance\n2. Existing pytest\n    suite passes\n(96/96 passed)",
-        facecolor="#F3FAF7",
-        edgecolor=COLOR_TEAL,
-        lw=0.95,
-    )
-
-    draw_box(
-        6.96,
-        0.74,
-        1.86,
-        1.78,
-        "Docker solvers",
-        "240 single-module\n(Opus 5.5) + 156\nhard 3-module runs\n(4 model tiers)\n= 396 isolated runs",
-        facecolor="#FFFFFF",
-    )
-
-    draw_box(
-        9.14,
-        0.74,
-        1.58,
-        1.78,
-        "Offline grader",
-        "Network = none\nHidden pytest\nToken & turn\naudit + canary\nverification",
-        facecolor="#F7F7F7",
-    )
-
-    # Primary arrows
-    draw_arrow(2.08, 1.63, 2.40, 1.63)
-    draw_arrow(4.52, 1.63, 4.84, 1.63)
-    draw_arrow(6.64, 1.63, 6.96, 1.63)
-    draw_arrow(8.82, 1.63, 9.14, 1.63)
-
-    # Control baseline bypass path (1.0x uncleaned arm) with clear label below
-    ax.plot([1.08, 1.08, 7.89, 7.89], [0.74, 0.34, 0.34, 0.74], color=COLOR_BLACK, lw=0.8, linestyle="--")
-    ax.annotate(
-        "",
-        xy=(7.89, 0.74),
-        xytext=(7.89, 0.52),
-        arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.85, mutation_scale=8.5),
-    )
     ax.text(
-        4.48,
-        0.06,
-        "1.0x uncleaned control baseline (identical tasks, prompts, and container isolation)",
+        50.0,
+        0.9,
+        "Strict 3-Model Parity: every model sees the exact same 30 repos, 4 doc versions, 90 prompts, Docker image, and offline grader.",
         ha="center",
         va="bottom",
-        fontsize=6.7,
-        color=COLOR_BLACK,
+        fontsize=7.6,
+        color=COLOR_GRAY,
+        style="italic",
     )
-
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
+    return save_pdf(fig, "fig1_pipeline.pdf")
 
 
-def build_fig2_frontier(
-    curve_entries: List[Dict],
-    runs_by_arm: Dict[str, Dict[str, Dict]],
-    out_path: Path,
-) -> None:
-    """Create Figure 2: Core trade-off frontier, paired savings, and amortization.
+# ---------------------------------------------------------------------------
+# Figure 2 (Methods): 30-Repo Benchmark & Compression Arms
+# ---------------------------------------------------------------------------
+
+
+def build_fig_methods_corpus(manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -> Path:
+    """Build Figure 2: 30-repo makeup and 4 frozen doc compression tiers.
 
     Args:
-        curve_entries: Aggregate curve metrics loaded from JSON.
-        runs_by_arm: Per-task merged run records by arm.
-        out_path: Destination vector PDF path.
+        manifest_by_arm: Snapshot manifest entries grouped by cleanup arm.
+
+    Returns:
+        Path to ``fig_methods_corpus.pdf``.
     """
-    fig, axes = plt.subplots(1, 3, figsize=(6.8, 2.25))
-    plt.subplots_adjust(wspace=0.34)
-    inst_ids = sorted(runs_by_arm["before"].keys())
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.45), gridspec_kw={"width_ratios": [1.05, 1.0]})
 
-    # ------------------------------------------------------------------
-    # Panel A: Prompt tokens vs. Hidden-test pass rate frontier
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    means_k: List[float] = []
-    err_lo: List[float] = []
-    err_hi: List[float] = []
-    pass_rates: List[float] = []
-
-    for arm in ARMS:
-        pts = [runs_by_arm[arm][i]["prompt_tokens"] / 1000.0 for i in inst_ids]
-        m, lo, hi = bootstrap_mean_ci(pts)
-        means_k.append(m)
-        err_lo.append(m - lo)
-        err_hi.append(hi - m)
-        pr = 100.0 * sum(1 for i in inst_ids if runs_by_arm[arm][i]["passed"]) / len(inst_ids)
-        pass_rates.append(pr)
-
-    ax.plot(means_k, pass_rates, color=COLOR_BLACK, lw=1.0, zorder=2)
-    arm_colors = [COLOR_SLATE, COLOR_TEAL, COLOR_BLUE, COLOR_ORANGE]
-    arm_markers = ["o", "s", "D", "^"]
-    # (text_x, text_y, ha) placed cleanly in whitespace without crossing the curve
-    label_specs = [
-        (59.4, 100.95, "center"),  # 1.0x above marker
-        (41.8, 98.95, "left"),     # 2.08x upper-left of marker
-        (51.4, 96.65, "left"),     # 5.66x right of marker
-        (46.2, 94.10, "left"),     # 13.90x lower-right of marker
-    ]
-    for idx, arm in enumerate(ARMS):
-        ax.errorbar(
-            means_k[idx],
-            pass_rates[idx],
-            xerr=[[err_lo[idx]], [err_hi[idx]]],
-            fmt=arm_markers[idx],
-            color=arm_colors[idx],
-            ecolor=COLOR_GRAY,
-            elinewidth=0.75,
-            capsize=2.0,
-            markersize=5.0,
-            markeredgecolor=COLOR_BLACK,
-            markeredgewidth=0.5,
-            zorder=4,
-        )
-        tx, ty, ha = label_specs[idx]
-        lbl = f"{ARM_SHORT[arm]} ({pass_rates[idx]:.1f}%)"
-        ax.text(
-            tx,
-            ty,
-            lbl,
-            fontsize=6.5,
-            color=COLOR_BLACK,
-            ha=ha,
-            va="center",
-        )
-
-    ax.set_title("(a) Accuracy-cost frontier", pad=5)
-    ax.set_xlabel("Mean prompt tokens per task (k)")
-    ax.set_ylabel("Hidden-test pass rate (%)")
-    ax.set_xlim(40.5, 66.0)
-    ax.set_ylim(93.0, 101.8)
-    ax.set_xticks([45, 50, 55, 60, 65])
-    ax.set_yticks([94, 96, 98, 100])
-    ax.grid(True, linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-
-    # ------------------------------------------------------------------
-    # Panel B: Paired % reduction vs. 1.0x baseline across 4 metrics
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    metrics = [
-        ("prompt_tokens", "Prompt\ntokens"),
-        ("total_tokens", "Total\ntokens"),
-        ("turns", "Agent\nturns"),
-        ("doc_reads", "Doc\nreads"),
-    ]
-    treated_arms = ("cleaned_2x", "cleaned_5x", "cleaned_10x")
-    bar_colors = [COLOR_TEAL, COLOR_BLUE, COLOR_ORANGE]
-    bar_hatches = ["", "//", ".."]
-    x = np.arange(len(metrics))
-    width = 0.25
-
-    for a_idx, arm in enumerate(treated_arms):
-        pct_vals: List[float] = []
-        pct_err_lo: List[float] = []
-        pct_err_hi: List[float] = []
-        for field, _ in metrics:
-            base_mean = statistics.mean(runs_by_arm["before"][i][field] for i in inst_ids)
-            diffs = [
-                100.0 * (runs_by_arm["before"][i][field] - runs_by_arm[arm][i][field]) / base_mean
-                for i in inst_ids
-            ]
-            m, lo, hi = bootstrap_mean_ci(diffs)
-            pct_vals.append(m)
-            pct_err_lo.append(max(0.0, m - lo))
-            pct_err_hi.append(max(0.0, hi - m))
-
-        offset = (a_idx - 1) * width
-        ax.bar(
-            x + offset,
-            pct_vals,
-            width=width,
-            color=bar_colors[a_idx],
-            edgecolor=COLOR_BLACK,
-            linewidth=0.55,
-            hatch=bar_hatches[a_idx],
-            label=ARM_SHORT[arm],
-            zorder=3,
-        )
-        ax.errorbar(
-            x + offset,
-            pct_vals,
-            yerr=[pct_err_lo, pct_err_hi],
-            fmt="none",
-            ecolor=COLOR_BLACK,
-            elinewidth=0.65,
-            capsize=1.5,
-            zorder=4,
-        )
-
-    ax.set_title("(b) Paired savings vs. 1.0x", pad=5)
-    ax.set_ylabel("Mean reduction (%)")
-    ax.set_xticks(x)
-    ax.set_xticklabels([lbl for _, lbl in metrics], fontsize=7.0)
-    ax.set_ylim(0, 68)
-    ax.set_yticks([0, 20, 40, 60])
-    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", handlelength=1.4, borderpad=0.3, labelspacing=0.25)
-
-    # ------------------------------------------------------------------
-    # Panel C: Cumulative prompt-token amortization (break-even tasks/repo)
-    # ------------------------------------------------------------------
-    ax = axes[2]
-    tasks = np.arange(0, 16)
-    base_pt = statistics.mean(runs_by_arm["before"][i]["prompt_tokens"] for i in inst_ids) / 1000.0
-    ax.plot(
-        tasks,
-        tasks * base_pt,
-        color=COLOR_SLATE,
-        linestyle="-",
-        lw=1.1,
-        label="1.0x (no cleanup)",
-    )
-
-    arm_curve_map = {
-        "cleaned_2x": (curve_entries[0], COLOR_TEAL, "--", "2.08x (7.9 tasks)"),
-        "cleaned_5x": (curve_entries[1], COLOR_BLUE, "-.", "5.66x (8.8 tasks)"),
-        "cleaned_10x": (curve_entries[2], COLOR_ORANGE, "-", "13.90x (5.4 tasks)"),
+    y = np.arange(len(ARCHETYPE_ORDER))
+    tier_colors = {"medium": COLOR_BLUE, "heavy": COLOR_AMBER, "extreme": COLOR_ORANGE}
+    tier_labels = {
+        "medium": "Medium (337 lines)",
+        "heavy": "Heavy (1,057 lines)",
+        "extreme": "Extreme (2,833 lines)",
     }
-    for arm in treated_arms:
-        entry, color, ls, lbl = arm_curve_map[arm]
-        cleaner_k = entry["efficiency"]["cleaner_tokens_per_repo_mean"] / 1000.0
-        solver_k = entry["efficiency"]["cleaned_prompt_tokens_mean"] / 1000.0
-        be = entry["efficiency"]["breakeven_tasks_per_repo"]
-        ax.plot(tasks, cleaner_k + tasks * solver_k, color=color, linestyle=ls, lw=1.15, label=lbl)
-        ax.plot(
-            be,
-            be * base_pt,
-            marker="o",
-            markersize=3.8,
-            color=color,
-            markeredgecolor=COLOR_BLACK,
-            markeredgewidth=0.5,
-            zorder=5,
+    left_acc = np.zeros(len(ARCHETYPE_ORDER))
+    for tier in TIERS:
+        counts = np.array(
+            [sum(1 for s in CORPUS_30_SPECS if s.archetype == arch and s.bloat_tier == tier) for arch in ARCHETYPE_ORDER]
+        )
+        bars = ax_l.barh(
+            y,
+            counts,
+            left=left_acc,
+            height=0.58,
+            color=tier_colors[tier],
+            edgecolor=COLOR_BLACK,
+            linewidth=0.65,
+            label=tier_labels[tier],
+        )
+        for bar, val, l0 in zip(bars, counts, left_acc):
+            if val > 0:
+                ax_l.text(
+                    l0 + val / 2.0,
+                    bar.get_y() + bar.get_height() / 2.0,
+                    str(int(val)),
+                    ha="center",
+                    va="center",
+                    fontsize=8.2,
+                    fontweight="bold",
+                    color="white" if tier != "heavy" else COLOR_BLACK,
+                )
+        left_acc += counts
+
+    ax_l.set_yticks(y)
+    ax_l.set_yticklabels([ARCHETYPE_LABELS[a] for a in ARCHETYPE_ORDER])
+    ax_l.invert_yaxis()
+    ax_l.set_xlim(0, 5.8)
+    ax_l.set_xticks([0, 1, 2, 3, 4, 5])
+    ax_l.set_xlabel("Repositories per service family (30 total)")
+    ax_l.set_title("(a) Balanced 30-Repo Test Set", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="x")
+    ax_l.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.48, -0.35), ncol=3, fontsize=7.5)
+
+    arm_lines = [
+        statistics.mean(r["before_md_lines"] for r in manifest_by_arm["cleaned_2x"]),
+        statistics.mean(r["after_md_lines"] for r in manifest_by_arm["cleaned_2x"]),
+        statistics.mean(r["after_md_lines"] for r in manifest_by_arm["cleaned_5x"]),
+        statistics.mean(r["after_md_lines"] for r in manifest_by_arm["cleaned_10x"]),
+    ]
+    arm_colors = ["#8C8C8C", COLOR_BLUE, COLOR_TEAL, "#117733"]
+    x = np.arange(len(ARMS))
+    bars_r = ax_r.bar(x, arm_lines, width=0.55, color=arm_colors, edgecolor=COLOR_BLACK, linewidth=0.75)
+
+    for idx, (bar, val) in enumerate(zip(bars_r, arm_lines)):
+        if idx == 0:
+            lbl = f"{val:,.0f} lines\n(baseline)"
+        else:
+            ratio = arm_lines[0] / val
+            pct = 100.0 * (arm_lines[0] - val) / arm_lines[0]
+            lbl = f"{val:,.0f} lines\n({ratio:.1f}x, -{pct:.0f}%)"
+        ax_r.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 45,
+            lbl,
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            fontweight="bold" if idx == 3 else "normal",
+            color=COLOR_BLACK,
         )
 
-    ax.set_title("(c) Cost amortization", pad=5)
-    ax.set_xlabel("Tasks per repository")
-    ax.set_ylabel("Cumulative prompt tokens (k)")
-    ax.set_xlim(0, 15)
-    ax.set_ylim(0, 950)
-    ax.set_xticks([0, 5, 10, 15])
-    ax.set_yticks([0, 300, 600, 900])
-    ax.grid(True, linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", handlelength=1.6, borderpad=0.3, labelspacing=0.22, fontsize=6.5)
+    ax_r.set_xticks(x)
+    ax_r.set_xticklabels([ARM_LABELS[a] for a in ARMS])
+    ax_r.set_ylim(0, 1780)
+    ax_r.set_ylabel("Avg. Markdown lines per repo")
+    ax_r.set_title("(b) Four Frozen Doc Versions", loc="left", pad=8)
+    clean_axes(ax_r, grid_axis="y")
 
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
+    fig.tight_layout(w_pad=2.2)
+    return save_pdf(fig, "fig_methods_corpus.pdf")
 
 
-def build_fig3_tiers(
-    runs_by_arm: Dict[str, Dict[str, Dict]], out_path: Path
-) -> None:
-    """Create Figure 3: Bloat-tier scaling across prompt tokens, turns, and reads.
+# ---------------------------------------------------------------------------
+# Figure 3 (Methods): Unified 90-Task Suite Diagram
+# ---------------------------------------------------------------------------
+
+
+def build_fig_methods_tests() -> Path:
+    """Build Figure 3: Unified 90-task test suite run identically by all 3 models.
+
+    Returns:
+        Path to ``fig_methods_tests.pdf``.
+    """
+    fig, ax = plt.subplots(figsize=(8.6, 2.75))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 36)
+    ax.axis("off")
+
+    cards = [
+        (
+            1.0,
+            30.5,
+            "#EEF6FB",
+            COLOR_BLUE,
+            "Standard Tasks: t1 & t2",
+            "60 tasks/arm/model (720 runs)\n"
+            "- 2 single-file tasks per repo\n"
+            "- Build one service or export rule\n"
+            "- Must ignore stale README traps\n"
+            "- Graded by hidden unit tests\n"
+            "- Tests everyday AI coding work",
+        ),
+        (
+            34.7,
+            30.5,
+            "#FFF4EC",
+            COLOR_ORANGE,
+            "Hard Stress Tasks: t3_hard",
+            "30 tasks/arm/model (360 runs)\n"
+            "- 1 full 3-file build per repo\n"
+            "- Wire service + audit + delivery\n"
+            "- 8 hidden rules checked per repo\n"
+            "- 240 rule checks/arm/model\n"
+            "- Tests cross-file rule tracking",
+        ),
+        (
+            68.4,
+            30.6,
+            "#EEF9F5",
+            COLOR_TEAL,
+            "Identical 3-Model Parity",
+            "360 runs x 3 models = 1,080\n"
+            "- GPT-5.3-Codex (medium)\n"
+            "- Claude Opus 5.5 (medium)\n"
+            "- Gemini 4 Neon (medium)\n"
+            "- Zero internet during grading\n"
+            "- Paired McNemar & perm. tests",
+        ),
+    ]
+
+    for x, w, fc, ec, title, body in cards:
+        rect = patches.FancyBboxPatch(
+            (x, 5.8),
+            w,
+            28.5,
+            boxstyle="round,pad=0.35,rounding_size=0.8",
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=1.2,
+        )
+        ax.add_patch(rect)
+        ax.text(x + w / 2.0, 32.3, title, ha="center", va="top", fontsize=9.0, fontweight="bold", color=COLOR_BLACK)
+        ax.plot([x + 1.1, x + w - 1.1], [28.7, 28.7], color=ec, linewidth=0.75, alpha=0.65)
+        ax.text(x + 1.3, 27.2, body, ha="left", va="top", fontsize=7.9, color=COLOR_BLACK, linespacing=1.42)
+
+    ax.text(
+        50.0,
+        1.5,
+        "All hidden test files are injected ONLY after the AI finishes, inside an offline Docker container (--network=none), preventing any test leakage.",
+        ha="center",
+        va="bottom",
+        fontsize=7.8,
+        color=COLOR_GRAY,
+        style="italic",
+    )
+    return save_pdf(fig, "fig_methods_tests.pdf")
+
+
+# ---------------------------------------------------------------------------
+# Figure 4 (Results Main): 3-Model Pass Rate & Token Frontier (1,080 Runs)
+# ---------------------------------------------------------------------------
+
+
+def build_fig2_frontier(summary: Dict[str, Any]) -> Path:
+    """Build Figure 4: 3-model + pooled pass rate and token cost across 4 arms.
 
     Args:
-        runs_by_arm: Per-task merged run records by arm.
-        out_path: Destination vector PDF path.
+        summary: Loaded ``parity_3model_medium_summary.json`` dictionary.
+
+    Returns:
+        Path to ``fig2_frontier.pdf``.
     """
-    fig, axes = plt.subplots(1, 3, figsize=(6.8, 2.25), sharex=True)
-    plt.subplots_adjust(wspace=0.30)
-    inst_ids = sorted(runs_by_arm["before"].keys())
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.75))
     x = np.arange(len(ARMS))
 
-    panels = [
-        ("prompt_tokens", 1000.0, "(a) Prompt tokens by tier", "Mean prompt tokens (k)", (38, 82), [40, 50, 60, 70, 80]),
-        ("turns", 1.0, "(b) Agent turns by tier", "Mean agent turns", (6.5, 12.2), [7, 8, 9, 10, 11, 12]),
-        ("doc_reads", 1.0, "(c) Doc reads by tier", "Mean doc reads", (1.0, 5.6), [1, 2, 3, 4, 5]),
-    ]
+    # Panel A: Pass rate (%) across all 90 tasks/arm per model + pooled
+    for model in MODELS:
+        label, color, ls, marker = MODEL_META[model]
+        ys = [summary["by_model"][model]["all"]["by_arm"][a]["pass_rate_pct"] for a in ARMS]
+        ax_l.plot(x, ys, color=color, linestyle=ls, marker=marker, markersize=6.0, linewidth=2.0, label=label)
+        if model == "gpt-5.3-codex":
+            codex_pos = [
+                (0.10, ys[0] - 0.5, "left"),
+                (1.06, ys[1] - 9.0, "center"),
+                (2.00, ys[2] - 9.0, "center"),
+                (3.00, ys[3] - 9.5, "right"),
+            ]
+            for (px, py, ha), yi in zip(codex_pos, ys):
+                ax_l.text(px, py, f"{yi:.1f}%", ha=ha, va="center", fontsize=7.4, color=color, fontweight="bold")
+        elif model == "gemini-4-neon":
+            ax_l.text(1.5, 106.5, "Gemini 4 Neon: 100.0% at all 4 tiers", ha="center", va="bottom", fontsize=7.3, color=color, fontweight="bold")
+        elif model == "claude-opus-5.5":
+            ax_l.text(0.05, 88.5, "Opus: 97.8%–98.9%", ha="left", va="center", fontsize=7.2, color=color, fontweight="bold")
 
-    for p_idx, (field, scale, title, ylabel, ylim, yticks) in enumerate(panels):
-        ax = axes[p_idx]
-        for tier in TIERS:
-            lbl, color, ls, marker = TIER_META[tier]
-            t_ids = [i for i in inst_ids if runs_by_arm["before"][i]["bloat_tier"] == tier]
-            means: List[float] = []
-            sems: List[float] = []
-            for arm in ARMS:
-                vals = [runs_by_arm[arm][i][field] / scale for i in t_ids]
-                means.append(statistics.mean(vals))
-                sems.append(statistics.stdev(vals) / np.sqrt(len(vals)))
-            ax.errorbar(
-                x,
-                means,
-                yerr=sems,
-                color=color,
-                linestyle=ls,
-                marker=marker,
-                markersize=4.5,
-                markeredgecolor=COLOR_BLACK,
-                markeredgewidth=0.45,
-                linewidth=1.15,
-                capsize=2.0,
-                elinewidth=0.7,
-                label=lbl,
-            )
+    pooled_pass = [summary["pooled"]["all"]["by_arm"][a]["pass_rate_pct"] for a in ARMS]
+    ax_l.plot(
+        x,
+        pooled_pass,
+        color=COLOR_BLACK,
+        linestyle="--",
+        marker="D",
+        markersize=5.2,
+        linewidth=2.1,
+        label="3-Model Average (270 tasks/arm)",
+    )
+    ax_l.text(0.06, pooled_pass[0] - 8.5, f"Avg: {pooled_pass[0]:.1f}%", ha="left", va="center", fontsize=7.3, color=COLOR_BLACK, fontweight="bold")
+    ax_l.annotate(
+        f"Avg: {pooled_pass[3]:.1f}%",
+        xy=(2.98, pooled_pass[3] - 0.8),
+        xytext=(2.18, 66.0),
+        ha="center",
+        va="center",
+        fontsize=7.3,
+        fontweight="bold",
+        color=COLOR_BLACK,
+        arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.8),
+    )
 
-        ax.set_title(title, pad=5)
-        ax.set_ylabel(ylabel)
-        ax.set_xticks(x)
-        ax.set_xticklabels([ARM_SHORT[a] for a in ARMS])
-        ax.set_xlabel("Compression level")
-        ax.set_ylim(*ylim)
-        ax.set_yticks(yticks)
-        ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
+    ax_l.set_xticks(x)
+    ax_l.set_xticklabels([ARM_LABELS[a] for a in ARMS])
+    ax_l.set_ylim(0, 117)
+    ax_l.set_yticks([0, 20, 40, 60, 80, 100])
+    ax_l.set_ylabel("All-task pass rate (%)")
+    ax_l.set_title("(a) Accuracy Across 90 Tasks / Model", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="y")
 
-    # Shared clean legend centered above panels
-    handles, labels = axes[0].get_legend_handles_labels()
+    # Panel B: Mean prompt tokens (k) across all 90 tasks/arm per model + pooled
+    for model in MODELS:
+        label, color, ls, marker = MODEL_META[model]
+        ys = [summary["by_model"][model]["all"]["by_arm"][a]["mean_prompt_tokens"] / 1000.0 for a in ARMS]
+        pct = summary["by_model"][model]["all"]["paired_vs_before"]["cleaned_10x"]["token_delta_pct"]
+        ax_r.plot(x, ys, color=color, linestyle=ls, marker=marker, markersize=6.0, linewidth=2.0, label=label)
+
+        if model == "claude-opus-5.5":
+            ax_r.text(0.04, ys[0] + 3.2, f"{ys[0]:.1f}k", ha="left", va="center", fontsize=7.3, color=color, fontweight="bold")
+            ax_r.text(3.02, ys[-1] + 3.4, f"{ys[-1]:.1f}k ({pct:+.1f}%)", ha="right", va="center", fontsize=7.3, color=color, fontweight="bold")
+        elif model == "gemini-4-neon":
+            ax_r.text(0.14, ys[0] - 2.3, f"{ys[0]:.1f}k", ha="left", va="center", fontsize=7.3, color=color, fontweight="bold")
+            ax_r.text(3.02, ys[-1] + 3.1, f"{ys[-1]:.1f}k ({pct:+.1f}%)", ha="right", va="center", fontsize=7.3, color=color, fontweight="bold")
+        else:
+            ax_r.text(0.04, ys[0] - 3.3, f"{ys[0]:.1f}k", ha="left", va="center", fontsize=7.3, color=color, fontweight="bold")
+            ax_r.text(3.02, ys[-1] - 3.3, f"{ys[-1]:.1f}k ({pct:+.1f}%)", ha="right", va="center", fontsize=7.3, color=color, fontweight="bold")
+
+    pooled_tok = [summary["pooled"]["all"]["by_arm"][a]["mean_prompt_tokens"] / 1000.0 for a in ARMS]
+    pooled_pct = summary["pooled"]["all"]["paired_vs_before"]["cleaned_10x"]["token_delta_pct"]
+    ax_r.plot(
+        x,
+        pooled_tok,
+        color=COLOR_BLACK,
+        linestyle="--",
+        marker="D",
+        markersize=5.2,
+        linewidth=2.1,
+        label="3-Model Average (270 tasks/arm)",
+    )
+    ax_r.text(0.04, pooled_tok[0] - 3.5, f"{pooled_tok[0]:.1f}k", ha="left", va="center", fontsize=7.3, color=COLOR_BLACK, fontweight="bold")
+    ax_r.text(
+        3.02,
+        pooled_tok[-1] - 3.6,
+        f"Avg: {pooled_tok[-1]:.1f}k ({pooled_pct:+.1f}%)",
+        ha="right",
+        va="center",
+        fontsize=7.3,
+        color=COLOR_BLACK,
+        fontweight="bold",
+    )
+
+    ax_r.set_xticks(x)
+    ax_r.set_xticklabels([ARM_LABELS[a] for a in ARMS])
+    ax_r.set_ylim(20, 72)
+    ax_r.set_yticks([20, 30, 40, 50, 60, 70])
+    ax_r.set_ylabel("Avg. prompt tokens per task (thousands)")
+    ax_r.set_title("(b) Prompt Token Cost Across 90 Tasks / Model", loc="left", pad=8)
+    clean_axes(ax_r, grid_axis="y")
+
+    handles, labels = ax_l.get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 1.07),
-        ncol=3,
-        frameon=True,
-        edgecolor=COLOR_BLACK,
-        handlelength=2.2,
-        columnspacing=1.3,
-        fontsize=7.3,
+        loc="lower center",
+        bbox_to_anchor=(0.5, -0.09),
+        ncol=2,
+        frameon=False,
+        fontsize=8.1,
+        columnspacing=1.8,
     )
+    fig.tight_layout(w_pad=2.0)
+    return save_pdf(fig, "fig2_frontier.pdf")
 
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
+
+# ---------------------------------------------------------------------------
+# Figure 5: Bloat Tiers Flatten + Payback Horizon
+# ---------------------------------------------------------------------------
 
 
-def build_fig4_cases(
-    runs_by_arm: Dict[str, Dict[str, Dict]], out_path: Path
-) -> None:
-    """Create Figure 4: Qualitative compression breakdown and failure concentration.
+def build_fig3_tiers(summary: Dict[str, Any], manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -> Path:
+    """Build Figure 5: Bloat-tier token flattening and cleanup break-even payback.
 
     Args:
-        runs_by_arm: Per-task merged run records by arm.
-        out_path: Destination vector PDF path.
-    """
-    fig, axes = plt.subplots(
-        1, 2, figsize=(6.8, 2.35), gridspec_kw={"width_ratios": [1.15, 0.98]}
-    )
-    plt.subplots_adjust(wspace=0.44)
-
-    # ------------------------------------------------------------------
-    # Panel A: p15_safereport line composition (active docs vs. meeting notes)
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    comp = load_safereport_composition()
-    y = np.arange(len(ARMS))
-    active_vals = [comp[a][0] for a in ARMS]
-    notes_vals = [comp[a][1] for a in ARMS]
-    totals = [comp[a][0] + comp[a][1] for a in ARMS]
-
-    ax.barh(
-        y,
-        active_vals,
-        height=0.56,
-        color=COLOR_TEAL,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        label="Active project docs",
-        zorder=3,
-    )
-    ax.barh(
-        y,
-        notes_vals,
-        left=active_vals,
-        height=0.56,
-        color=COLOR_ORANGE,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        hatch="//",
-        label="Old meeting notes",
-        zorder=3,
-    )
-
-    for idx, tot in enumerate(totals):
-        ax.text(
-            tot + 55,
-            idx,
-            f"{tot:,} (13/13)",
-            va="center",
-            ha="left",
-            fontsize=6.8,
-            color=COLOR_BLACK,
-        )
-
-    ax.set_yticks(y)
-    ax.set_yticklabels([ARM_SHORT[a] for a in ARMS])
-    ax.invert_yaxis()
-    ax.set_xlim(0, 4250)
-    ax.set_xticks([0, 1000, 2000, 3000])
-    ax.set_xlabel("Markdown lines (active facts kept / 13)")
-    ax.set_title("(a) Clutter removal in p15_safereport", pad=5)
-    ax.grid(True, axis="x", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="lower right", handlelength=1.4, borderpad=0.3, fontsize=6.8)
-
-    # ------------------------------------------------------------------
-    # Panel B: Archetype x Compression pass-rate matrix (6 x 4)
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    inst_ids = sorted(runs_by_arm["before"].keys())
-    mat = np.zeros((len(ARCHETYPE_ORDER), len(ARMS)), dtype=int)
-    for r_idx, arch in enumerate(ARCHETYPE_ORDER):
-        a_ids = [i for i in inst_ids if runs_by_arm["before"][i]["archetype"] == arch]
-        for c_idx, arm in enumerate(ARMS):
-            mat[r_idx, c_idx] = sum(1 for i in a_ids if runs_by_arm[arm][i]["passed"])
-
-    # Colorblind- and grayscale-safe luminance scale (7..10 -> light orange to pale teal)
-    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
-        "pass_scale", ["#D55E00", "#F0B27A", "#E6F4EF", "#BFE6D8"]
-    )
-    ax.imshow(mat, cmap=cmap, vmin=7, vmax=10, aspect="auto")
-
-    for r_idx in range(len(ARCHETYPE_ORDER)):
-        for c_idx in range(len(ARMS)):
-            val = mat[r_idx, c_idx]
-            txt_color = "#FFFFFF" if val == 7 else COLOR_BLACK
-            ax.text(
-                c_idx,
-                r_idx,
-                f"{val}/10",
-                ha="center",
-                va="center",
-                fontsize=7.3,
-                fontweight="bold" if val < 10 else "normal",
-                color=txt_color,
-            )
-
-    # Subtle black cell grid
-    ax.set_xticks(np.arange(len(ARMS)))
-    ax.set_xticklabels([ARM_SHORT[a] for a in ARMS])
-    ax.set_yticks(np.arange(len(ARCHETYPE_ORDER)))
-    ax.set_yticklabels([ARCHETYPE_LABELS[a] for a in ARCHETYPE_ORDER])
-    ax.set_xticks(np.arange(-0.5, len(ARMS), 1), minor=True)
-    ax.set_yticks(np.arange(-0.5, len(ARCHETYPE_ORDER), 1), minor=True)
-    ax.grid(which="minor", color=COLOR_BLACK, linestyle="-", linewidth=0.6)
-    ax.tick_params(which="minor", bottom=False, left=False)
-    ax.set_xlabel("Compression level")
-    ax.set_title("(b) Hidden-test passes by archetype", pad=5)
-
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
-
-
-def load_hard_suite_data() -> Tuple[Dict[str, List[Dict]], List[Tuple[str, float, float, float]]]:
-    """Load the 120-run Codex hard stress test and 4-model cross-tier ladder.
+        summary: Loaded ``parity_3model_medium_summary.json`` dictionary.
+        manifest_by_arm: Snapshot manifest entries grouped by cleanup arm.
 
     Returns:
-        Tuple ``(codex_by_arm, model_ladder)`` where ``model_ladder`` contains
-        ``(short_label, before_contract_pct, cleaned5x_contract_pct, tok_change_pct)``.
+        Path to ``fig3_tiers.pdf``.
     """
-    hard_root = RESULTS_DIR / "bulky_v2_hard"
-    codex_full = json.loads(
-        (hard_root / "gpt-5.3-codex__medium" / "eval_full.json").read_text(encoding="utf-8")
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.5), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    runs = summary["runs"]
+    x = np.arange(len(ARMS))
+
+    for tier in TIERS:
+        label, color, ls, marker = TIER_META[tier]
+        ys = [
+            statistics.mean(r["prompt_tokens"] for r in runs if r["bloat_tier"] == tier and r["arm"] == arm) / 1000.0
+            for arm in ARMS
+        ]
+        pct = 100.0 * (ys[-1] - ys[0]) / ys[0]
+        ax_l.plot(x, ys, color=color, linestyle=ls, marker=marker, markersize=6.2, linewidth=2.0, label=f"{label} ({pct:+.1f}%)")
+        dy0 = 2.5 if tier == "extreme" else (-2.9 if tier == "medium" else -3.0)
+        ax_l.text(0.03, ys[0] + dy0, f"{ys[0]:.1f}k", ha="left", va="center", fontsize=7.5, color=color, fontweight="bold")
+
+    ax_l.annotate(
+        "All 3 clutter tiers flatten\nto ~38.4k–39.9k tokens",
+        xy=(3.0, 39.2),
+        xytext=(1.85, 30.2),
+        fontsize=7.6,
+        color=COLOR_BLACK,
+        ha="center",
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#F5F5F5", edgecolor=COLOR_GRAY, lw=0.7),
+        arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.9),
     )
-    codex_by_arm: Dict[str, List[Dict]] = {a: [] for a in ARMS}
-    for row in codex_full["runs"]:
-        codex_by_arm[row["arm"]].append(row)
 
-    ladder_specs = [
-        ("claude-haiku-4.5__default", "Haiku 4.5\n(fast)"),
-        ("gpt-5.3-codex__medium", "Codex 5.3\n(medium)"),
-        ("claude-sonnet-5__medium", "Sonnet 5\n(medium)"),
-        ("claude-opus-5.5__high", "Opus 5.5\n(high)"),
+    ax_l.set_xticks(x)
+    ax_l.set_xticklabels([ARM_LABELS[a] for a in ARMS])
+    ax_l.set_ylim(25, 69)
+    ax_l.set_yticks([30, 40, 50, 60])
+    ax_l.set_ylabel("Avg. prompt tokens per task (thousands)")
+    ax_l.set_title("(a) Clutter Tax Disappears at Deep Clean", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="y")
+    ax_l.legend(frameon=False, loc="upper right", fontsize=7.3)
+
+    c2_cost = statistics.mean(r["cleaner_tokens"] for r in manifest_by_arm["cleaned_2x"])
+    c10_cost = statistics.mean(r["cleaner_tokens"] for r in manifest_by_arm["cleaned_10x"])
+
+    groups = [
+        ("Gemini 4 Neon", summary["by_model"]["gemini-4-neon"]["all"]["paired_vs_before"]),
+        ("Claude Opus 5.5", summary["by_model"]["claude-opus-5.5"]["all"]["paired_vs_before"]),
+        ("3-Model Avg.", summary["pooled"]["all"]["paired_vs_before"]),
+        ("GPT-5.3-Codex", summary["by_model"]["gpt-5.3-codex"]["all"]["paired_vs_before"]),
     ]
-    model_ladder: List[Tuple[str, float, float, float]] = []
-    for slug, label in ladder_specs:
-        pilot = json.loads((hard_root / slug / "eval_pilot.json").read_text(encoding="utf-8"))
-        b_rows = [r for r in pilot["runs"] if r["arm"] == "before"]
-        c_rows = [r for r in pilot["runs"] if r["arm"] == "cleaned_5x"]
-        b_pct = 100.0 * sum(r["tests_passed"] for r in b_rows) / sum(r["tests_total"] for r in b_rows)
-        c_pct = 100.0 * sum(r["tests_passed"] for r in c_rows) / sum(r["tests_total"] for r in c_rows)
-        b_tok = statistics.mean(r["prompt_tokens"] for r in b_rows)
-        c_tok = statistics.mean(r["prompt_tokens"] for r in c_rows)
-        tok_pct = 100.0 * (c_tok - b_tok) / b_tok
-        model_ladder.append((label, b_pct, c_pct, tok_pct))
+    y = np.arange(len(groups))
+    h = 0.34
+    pb_10x = [c10_cost / (-g[1]["cleaned_10x"]["mean_token_delta"]) for g in groups]
+    pb_2x = [c2_cost / (-g[1]["cleaned_2x"]["mean_token_delta"]) for g in groups]
 
-    return codex_by_arm, model_ladder
+    b1 = ax_r.barh(y - h / 2, pb_10x, height=h, color=COLOR_TEAL, edgecolor=COLOR_BLACK, linewidth=0.7, label="Deep clean (10x)")
+    b2 = ax_r.barh(y + h / 2, pb_2x, height=h, color="#A6CEE3", edgecolor=COLOR_BLACK, linewidth=0.7, label="Light clean (2x)")
+
+    for bar, val in zip(b1, pb_10x):
+        ax_r.text(val + 0.28, bar.get_y() + bar.get_height() / 2.0, f"{val:.1f} tasks", va="center", ha="left", fontsize=7.5, fontweight="bold")
+    for bar, val in zip(b2, pb_2x):
+        ax_r.text(val + 0.28, bar.get_y() + bar.get_height() / 2.0, f"{val:.1f} tasks", va="center", ha="left", fontsize=7.4, color=COLOR_GRAY)
+
+    ax_r.set_yticks(y)
+    ax_r.set_yticklabels([g[0] for g in groups])
+    ax_r.invert_yaxis()
+    ax_r.set_xlim(0, 16.5)
+    ax_r.set_xticks([0, 4, 8, 12, 16])
+    ax_r.set_xlabel("Tasks needed to pay back one-time cleanup")
+    ax_r.set_title("(b) Fast Break-Even (Lower Is Better)", loc="left", pad=8)
+    clean_axes(ax_r, grid_axis="x")
+    ax_r.legend(frameon=False, loc="upper right", fontsize=7.5)
+
+    fig.tight_layout(w_pad=2.0)
+    return save_pdf(fig, "fig3_tiers.pdf")
 
 
-def build_fig5_hard_stress(out_path: Path) -> None:
-    """Create Figure 5: Non-ceiling hard cross-module stress test across compression and models.
+# ---------------------------------------------------------------------------
+# Figure 6: Top Per-Repo Wins + AI Turns & Doc-Reading Habits
+# ---------------------------------------------------------------------------
+
+
+def build_fig4_cases(summary: Dict[str, Any]) -> Path:
+    """Build Figure 6: Top per-repo token drops and per-model turns/doc-read shifts.
 
     Args:
-        out_path: Destination vector PDF path.
+        summary: Loaded ``parity_3model_medium_summary.json`` dictionary.
+
+    Returns:
+        Path to ``fig4_cases.pdf``.
     """
-    codex_by_arm, model_ladder = load_hard_suite_data()
-    fig, axes = plt.subplots(
-        1, 2, figsize=(6.8, 2.70), gridspec_kw={"width_ratios": [1.04, 1.06]}
-    )
-    plt.subplots_adjust(wspace=0.28, top=0.77, bottom=0.18)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.6), gridspec_kw={"width_ratios": [1.08, 1.0]})
+    runs = summary["runs"]
 
-    # ------------------------------------------------------------------
-    # Panel A: 30-repo x 4-arm hard 3-module suite (gpt-5.3-codex, N=120)
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    x = np.arange(len(ARMS))
-    w = 0.36
-    full_pcts: List[float] = []
-    contract_pcts: List[float] = []
-    tok_means: List[float] = []
-    for arm in ARMS:
-        rows = codex_by_arm[arm]
-        full_pcts.append(100.0 * sum(1 for r in rows if r["passed"]) / len(rows))
-        contract_pcts.append(
-            100.0 * sum(r["tests_passed"] for r in rows) / sum(r["tests_total"] for r in rows)
-        )
-        tok_means.append(statistics.mean(r["prompt_tokens"] for r in rows))
+    by_proj: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in runs:
+        by_proj.setdefault((r["project_id"], r["arm"]), []).append(r)
 
-    bars_full = ax.bar(
-        x - w / 2,
-        full_pcts,
-        width=w,
-        color=COLOR_BLUE,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        label="Full 3-module pass (30)",
-        zorder=3,
-    )
-    bars_con = ax.bar(
-        x + w / 2,
-        contract_pcts,
-        width=w,
-        color=COLOR_TEAL,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        hatch="//",
-        label="Contract checks (240/arm)",
-        zorder=3,
-    )
-    for bar, val in zip(bars_full, full_pcts):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2 - 0.02,
-            val + 2.0,
-            f"{val:.0f}%",
-            ha="center",
-            va="bottom",
-            fontsize=6.4,
-            color=COLOR_BLACK,
-        )
-    for bar, val in zip(bars_con, contract_pcts):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2 + 0.02,
-            val + 2.0,
-            f"{val:.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=6.4,
+    proj_stats = []
+    for spec in CORPUS_30_SPECS:
+        b_rows = by_proj[(spec.project_id, "before")]
+        c_rows = by_proj[(spec.project_id, "cleaned_10x")]
+        bt = statistics.mean(r["prompt_tokens"] for r in b_rows)
+        ct = statistics.mean(r["prompt_tokens"] for r in c_rows)
+        pct = 100.0 * (ct - bt) / bt
+        bp = sum(r["passed"] for r in b_rows)
+        cp = sum(r["passed"] for r in c_rows)
+        proj_stats.append((pct, spec.project_id, spec.bloat_tier, bp, cp))
+
+    top8 = sorted(proj_stats)[:8]
+    y = np.arange(len(top8))
+    vals = [-row[0] for row in top8]
+    colors = [COLOR_ORANGE if row[2] == "extreme" else (COLOR_AMBER if row[2] == "heavy" else COLOR_BLUE) for row in top8]
+    bars = ax_l.barh(y, vals, height=0.62, color=colors, edgecolor=COLOR_BLACK, linewidth=0.7)
+
+    for bar, (pct, _pid, _tier, bp, cp) in zip(bars, top8):
+        ax_l.text(
+            -pct + 0.8,
+            bar.get_y() + bar.get_height() / 2.0,
+            f"-{-pct:.1f}%  ({bp}/9 -> {cp}/9)",
+            va="center",
+            ha="left",
+            fontsize=7.3,
             color=COLOR_BLACK,
         )
 
-    base_tok = tok_means[0]
-    xtick_labels = [
-        f"{ARM_SHORT[a]}\n({tok_means[i]/1000:.1f}k)"
-        if i == 0
-        else f"{ARM_SHORT[a]}\n({100*(tok_means[i]-base_tok)/base_tok:.0f}% tok)"
-        for i, a in enumerate(ARMS)
+    ax_l.set_yticks(y)
+    ax_l.set_yticklabels([row[1].split("_", 1)[1] for row in top8])
+    ax_l.invert_yaxis()
+    ax_l.set_xlim(0, 65)
+    ax_l.set_xticks([0, 15, 30, 45])
+    ax_l.set_xlabel("Prompt token drop at 10x clean (%, 3-model avg)")
+    ax_l.set_title("(a) Top 8 Repos by Token Savings", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="x")
+
+    # Put 3-tier clutter legend cleanly below x-axis with zero bar overlap
+    tier_handles = [
+        patches.Patch(facecolor=COLOR_ORANGE, edgecolor=COLOR_BLACK, lw=0.6, label="Extreme (2,833)"),
+        patches.Patch(facecolor=COLOR_AMBER, edgecolor=COLOR_BLACK, lw=0.6, label="Heavy (1,057)"),
+        patches.Patch(facecolor=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.6, label="Medium (337)"),
     ]
-    ax.set_xticks(x)
-    ax.set_xticklabels(xtick_labels, fontsize=6.8)
-    ax.set_ylabel("Pass rate (%)")
-    ax.set_ylim(0, 114)
-    ax.set_yticks([0, 25, 50, 75, 100])
-    ax.set_title("(a) Hard 3-module suite (Codex 5.3, N=120)", pad=22)
-    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.01),
-        ncol=2,
-        handlelength=1.2,
-        columnspacing=0.8,
-        borderpad=0.28,
-        fontsize=6.3,
-    )
+    ax_l.legend(handles=tier_handles, frameon=False, loc="upper center", bbox_to_anchor=(0.48, -0.22), ncol=3, fontsize=7.0, columnspacing=0.9)
 
-    # ------------------------------------------------------------------
-    # Panel B: 4-model cross-tier ladder (6 stratified repos, 48 contracts)
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    xm = np.arange(len(model_ladder))
-    wm = 0.36
-    b_vals = [row[1] for row in model_ladder]
-    c_vals = [row[2] for row in model_ladder]
+    x = np.arange(len(MODELS))
+    w = 0.19
+    turns_b = [summary["by_model"][m]["all"]["by_arm"]["before"]["mean_turns"] for m in MODELS]
+    turns_c = [summary["by_model"][m]["all"]["by_arm"]["cleaned_10x"]["mean_turns"] for m in MODELS]
+    docs_b = [summary["by_model"][m]["all"]["by_arm"]["before"]["mean_doc_reads"] for m in MODELS]
+    docs_c = [summary["by_model"][m]["all"]["by_arm"]["cleaned_10x"]["mean_doc_reads"] for m in MODELS]
 
-    bars_b = ax.bar(
-        xm - wm / 2,
-        b_vals,
-        width=wm,
-        color=COLOR_ORANGE,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        label="1.0x (Uncleaned)",
-        zorder=3,
-    )
-    bars_c = ax.bar(
-        xm + wm / 2,
-        c_vals,
-        width=wm,
-        color=COLOR_TEAL,
-        edgecolor=COLOR_BLACK,
-        linewidth=0.6,
-        hatch="//",
-        label="5.66x (Cleaned)",
-        zorder=3,
-    )
+    r1 = ax_r.bar(x - 1.5 * w, turns_b, width=w, color="#A6A6A6", edgecolor=COLOR_BLACK, lw=0.65, label="AI turns (Before)")
+    r2 = ax_r.bar(x - 0.5 * w, turns_c, width=w, color=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.65, label="AI turns (10x clean)")
+    r3 = ax_r.bar(x + 0.5 * w, docs_b, width=w, color="#F4C7A3", edgecolor=COLOR_BLACK, lw=0.65, label="Docs opened (Before)")
+    r4 = ax_r.bar(x + 1.5 * w, docs_c, width=w, color=COLOR_TEAL, edgecolor=COLOR_BLACK, lw=0.65, label="Docs opened (10x clean)")
 
-    def _fmt_pct(val: float) -> str:
-        return "100%" if val >= 99.95 else f"{val:.1f}%"
-
-    for idx, (bv, cv) in enumerate(zip(b_vals, c_vals)):
-        ax.text(
-            bars_b[idx].get_x() + wm / 2 - 0.03,
-            bv + 1.8,
-            _fmt_pct(bv),
-            ha="center",
-            va="bottom",
-            fontsize=6.1,
-            color=COLOR_BLACK,
-        )
-        ax.text(
-            bars_c[idx].get_x() + wm / 2 + 0.03,
-            cv + 1.8,
-            _fmt_pct(cv),
-            ha="center",
-            va="bottom",
-            fontsize=6.1,
-            color=COLOR_BLACK,
-        )
-        gain = cv - bv
-        if gain > 0.5:
-            ax.text(
-                xm[idx],
-                max(bv, cv) + 11.5,
-                f"+{gain:.1f} pp",
+    for group_bars in (r1, r2, r3, r4):
+        for b in group_bars:
+            h_val = b.get_height()
+            ax_r.text(
+                b.get_x() + b.get_width() / 2.0,
+                h_val + 0.35,
+                f"{h_val:.1f}",
                 ha="center",
                 va="bottom",
-                fontsize=6.4,
-                fontweight="bold",
-                color=COLOR_BLUE,
-            )
-
-    ax.set_xticks(xm)
-    ax.set_xticklabels([row[0] for row in model_ladder], fontsize=6.7)
-    ax.set_ylabel("Contract pass rate (%)")
-    ax.set_ylim(0, 124)
-    ax.set_yticks([0, 25, 50, 75, 100])
-    ax.set_title("(b) Cross-model ladder (6 repos, 48 checks)", pad=22)
-    ax.grid(True, axis="y", linestyle=":", linewidth=0.5, color=COLOR_LIGHT_GRAY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.01),
-        ncol=2,
-        handlelength=1.2,
-        columnspacing=0.9,
-        borderpad=0.28,
-        fontsize=6.3,
-    )
-
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
-
-
-def build_fig_methods_corpus(out_path: Path) -> None:
-    """Create Methods Figure: single-blueprint generation flow and complete 30-repo corpus map.
-
-    Args:
-        out_path: Destination vector PDF path.
-    """
-    fig, axes = plt.subplots(
-        1, 2, figsize=(7.0, 3.05), gridspec_kw={"width_ratios": [1.05, 1.45]}
-    )
-    plt.subplots_adjust(wspace=0.33, top=0.84, bottom=0.06, left=0.01, right=0.99)
-
-    # ------------------------------------------------------------------
-    # Panel A: Single-blueprint data & test generator schematic
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 10)
-    ax.axis("off")
-    ax.set_title("(a) Single-blueprint data & test generation", fontsize=8.1, pad=14)
-
-    def _box(
-        x: float,
-        y: float,
-        w: float,
-        h: float,
-        title: str,
-        body: str,
-        facecolor: str,
-        edgecolor: str = COLOR_BLACK,
-        lw: float = 0.85,
-    ) -> None:
-        rect = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.12,rounding_size=0.18",
-            facecolor=facecolor,
-            edgecolor=edgecolor,
-            linewidth=lw,
-            zorder=3,
-        )
-        ax.add_patch(rect)
-        ax.text(
-            x + 0.22,
-            y + h - 0.30,
-            title,
-            ha="left",
-            va="top",
-            fontsize=6.45,
-            fontweight="bold",
-            color=COLOR_BLACK,
-            zorder=4,
-        )
-        ax.text(
-            x + 0.22,
-            y + h - 0.78,
-            body,
-            ha="left",
-            va="top",
-            fontsize=5.75,
-            color="#222222",
-            linespacing=1.22,
-            zorder=4,
-        )
-
-    _box(
-        0.2,
-        7.65,
-        9.6,
-        2.05,
-        "1. ProjectSpec Blueprint (corpus_specs.py)",
-        "Defines 30 repos (6 domains x 3 clutter tiers).\n"
-        "Pins 13 active Oct rules: codes, headers, retries,\n"
-        "schema version, and 4 secret redaction keys.",
-        facecolor="#F2F4F7",
-        lw=1.0,
-    )
-
-    # Vertical bus on left fanning out to 3 synchronized generated artifacts
-    bus_x = 0.65
-    ax.plot([bus_x, bus_x], [7.65, 1.15], color=COLOR_BLACK, lw=0.9, zorder=2)
-    for target_y in [6.05, 3.60, 1.15]:
-        ax.annotate(
-            "",
-            xy=(1.25, target_y),
-            xytext=(bus_x, target_y),
-            arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.85, mutation_scale=8),
-            zorder=4,
-        )
-
-    _box(
-        1.30,
-        5.05,
-        8.5,
-        1.98,
-        "2a. Starter Python Code (corpus_code.py)",
-        "3 stub modules (service.py, audit.py, delivery.py),\n"
-        "shared models/errors, and 1 baseline smoke test.\n"
-        "Unmodified across arms (AST-verified).",
-        facecolor="#EBF5FB",
-    )
-    _box(
-        1.30,
-        2.60,
-        8.5,
-        1.98,
-        "2b. Cluttered Markdown Docs (v2_docs.py)",
-        "Active ADRs (DEC-001..008 v3) + stale Q2 trap\n"
-        "in AGENTS.md + unapproved Nov 2 HTTP 425 draft\n"
-        "+ 15, 19, or 27 .md files by clutter tier.",
-        facecolor="#FEF5E7",
-    )
-    _box(
-        1.30,
-        0.15,
-        8.5,
-        1.98,
-        "2c. Hidden pytest Suites (hard_tasks.py)",
-        "Generated from the exact same ProjectSpec.\n"
-        "Withheld during solving; injected into fresh\n"
-        "--network=none containers for offline grading.",
-        facecolor="#E8F8F5",
-    )
-
-    # ------------------------------------------------------------------
-    # Panel B: Complete 30-repository corpus matrix (6 archetypes x 5 repos)
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    ax.set_xlim(-0.05, 5.05)
-    ax.set_ylim(-0.05, 6.05)
-    ax.set_title("(b) All 30 benchmark repositories (6 domains x 5 repos)", fontsize=8.3, pad=22)
-
-    arch_order = [
-        ("ledger", "Ledger"),
-        ("webhook", "Webhook"),
-        ("audit_export", "Audit export"),
-        ("inventory", "Inventory"),
-        ("ratelimit", "Rate limit"),
-        ("flags", "Feature flags"),
-    ]
-    tier_styles = {
-        "medium": ("#D6EAF8", "#2E86C1", "-"),
-        "heavy": ("#FDEBD0", "#CA6F1E", "--"),
-        "extreme": ("#FADBD8", "#B03A2E", "-"),
-    }
-    pilot_set = set(V2_PILOT_PROJECTS)
-    specs_by_arch: Dict[str, List] = {k: [] for k, _ in arch_order}
-    for sp in CORPUS_30_SPECS:
-        specs_by_arch[sp.archetype].append(sp)
-
-    for r_idx, (arch_key, _) in enumerate(arch_order):
-        row_y = 5 - r_idx
-        for c_idx, sp in enumerate(specs_by_arch[arch_key]):
-            fc, ec, ls = tier_styles[sp.bloat_tier]
-            is_pilot = sp.project_id in pilot_set
-            rect = patches.Rectangle(
-                (c_idx + 0.05, row_y + 0.07),
-                0.90,
-                0.86,
-                facecolor=fc,
-                edgecolor=COLOR_BLACK if is_pilot else ec,
-                linestyle="-" if is_pilot else ls,
-                linewidth=1.35 if is_pilot else 0.75,
-                zorder=3,
-            )
-            ax.add_patch(rect)
-            pid_num, pid_slug = sp.project_id.split("_", 1)
-            label_top = f"{pid_num}*" if is_pilot else pid_num
-            ax.text(
-                c_idx + 0.50,
-                row_y + 0.65,
-                label_top,
-                ha="center",
-                va="center",
-                fontsize=6.5,
-                fontweight="bold",
+                fontsize=6.8,
                 color=COLOR_BLACK,
-                zorder=4,
-            )
-            ax.text(
-                c_idx + 0.50,
-                row_y + 0.34,
-                pid_slug,
-                ha="center",
-                va="center",
-                fontsize=5.6,
-                color="#1A1A1A",
-                zorder=4,
             )
 
-    ax.set_yticks([5.5 - i for i in range(6)])
-    ax.set_yticklabels([lbl for _, lbl in arch_order], fontsize=7.0)
-    ax.set_xticks([0.5, 1.5, 2.5, 3.5, 4.5])
-    ax.set_xticklabels([f"Repo {i}" for i in range(1, 6)], fontsize=6.8)
-    ax.tick_params(length=0)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
+    ax_r.set_xticks(x)
+    ax_r.set_xticklabels([MODEL_SHORT[m] for m in MODELS])
+    ax_r.set_ylim(0, 18.2)
+    ax_r.set_yticks([0, 4, 8, 12, 16])
+    ax_r.set_ylabel("Mean count per task (90 tasks/arm)")
+    ax_r.set_title("(b) AI Steps & Doc Reads Shift After Cleanup", loc="left", pad=8)
+    clean_axes(ax_r, grid_axis="y")
+    ax_r.legend(frameon=False, loc="upper left", ncol=2, fontsize=6.9, columnspacing=0.8)
 
-    legend_handles = [
-        patches.Patch(facecolor="#D6EAF8", edgecolor="#2E86C1", lw=0.75, label="Medium (337 ln)"),
-        patches.Patch(facecolor="#FDEBD0", edgecolor="#CA6F1E", lw=0.75, ls="--", label="Heavy (1,057 ln)"),
-        patches.Patch(facecolor="#FADBD8", edgecolor="#B03A2E", lw=0.75, label="Extreme (2,833 ln)"),
-        patches.Patch(facecolor="white", edgecolor=COLOR_BLACK, lw=1.35, label="* 6-repo ladder"),
-    ]
-    ax.legend(
-        handles=legend_handles,
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.005),
-        ncol=4,
-        handlelength=1.1,
-        columnspacing=0.65,
-        borderpad=0.25,
-        fontsize=6.0,
-    )
-
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
+    fig.tight_layout(w_pad=1.9)
+    return save_pdf(fig, "fig4_cases.pdf")
 
 
-def build_fig_methods_tests(out_path: Path) -> None:
-    """Create Methods Figure: hidden-test isolation flow and 8-contract Codex heatmap.
+# ---------------------------------------------------------------------------
+# Figure 7: Standard vs Hard Stress Suite + 8-Contract Failure Heatmap
+# ---------------------------------------------------------------------------
+
+
+def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
+    """Build Figure 7: Standard vs Hard token savings and Codex 8-contract heatmap.
 
     Args:
-        out_path: Destination vector PDF path.
+        summary: Loaded ``parity_3model_medium_summary.json`` dictionary.
+
+    Returns:
+        Path to ``fig5_hard_stress.pdf``.
     """
-    hard_path = RESULTS_DIR / "bulky_v2_hard" / "gpt-5.3-codex__medium" / "eval_full.json"
-    hard_data = json.loads(hard_path.read_text(encoding="utf-8"))
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.65), gridspec_kw={"width_ratios": [1.18, 1.18]})
 
-    test_order = [
-        ("test_dec001_002_003_core_service_rules", "DEC-001..003 Core rules"),
-        ("test_dec004_idempotency_before_parent_check", "DEC-004 Idemp. order*"),
-        ("test_dec005_cross_tenant_isolation", "DEC-005 Tenant isol.*"),
-        ("test_dec006_all_four_redaction_keys_and_exception_secret_scrub", "DEC-006 4 keys+scrub*"),
-        ("test_dec007_active_signing_headers_and_version", "DEC-007 Sign prefix*"),
-        ("test_dec008_retry_policy_rejects_unagreed_v4_425_and_stale_extra", "DEC-008 No 425/Q2*"),
-        ("test_dec008_same_timestamp_export_tiebreak_and_full_redaction", "DEC-008 Export sort*"),
-        ("test_cross_module_service_to_export_integration", "Cross-module flow"),
+    labels = ["GPT-5.3-\nCodex", "Claude\nOpus 5.5", "Gemini 4\nNeon", "3-Model\nAverage"]
+    blocks = [
+        summary["by_model"]["gpt-5.3-codex"],
+        summary["by_model"]["claude-opus-5.5"],
+        summary["by_model"]["gemini-4-neon"],
+        summary["pooled"],
     ]
+    std_save = [-b["standard"]["paired_vs_before"]["cleaned_10x"]["token_delta_pct"] for b in blocks]
+    hard_save = [-b["hard"]["paired_vs_before"]["cleaned_10x"]["token_delta_pct"] for b in blocks]
 
-    mat = np.zeros((len(test_order), len(ARMS)), dtype=int)
-    for r_idx, (t_key, _) in enumerate(test_order):
-        for c_idx, arm in enumerate(ARMS):
-            mat[r_idx, c_idx] = sum(
-                1
-                for row in hard_data["runs"]
-                if row["arm"] == arm and row["per_test"].get(t_key) == "PASSED"
-            )
+    x = np.arange(len(labels)) * 1.18
+    w = 0.38
+    b_std = ax_l.bar(x - w / 2 - 0.02, std_save, width=w, color="#A6CEE3", edgecolor=COLOR_BLACK, lw=0.75, label="Standard tasks (t1+t2)")
+    b_hrd = ax_l.bar(x + w / 2 + 0.02, hard_save, width=w, color=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.75, label="Hard 3-file tasks (t3_hard)")
 
-    fig, axes = plt.subplots(
-        1, 2, figsize=(7.0, 2.85), gridspec_kw={"width_ratios": [1.05, 1.15]}
-    )
-    plt.subplots_adjust(wspace=0.52, top=0.88, bottom=0.14, left=0.02, right=0.99)
+    for bar, val in zip(b_std, std_save):
+        ax_l.text(bar.get_x() + bar.get_width() / 2.0, val - 3.2, f"-{val:.1f}%", ha="center", va="center", fontsize=6.2, color=COLOR_BLACK)
+    for bar, val in zip(b_hrd, hard_save):
+        ax_l.text(bar.get_x() + bar.get_width() / 2.0, val + 0.9, f"-{val:.1f}%", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=COLOR_BLUE)
 
-    # ------------------------------------------------------------------
-    # Panel A: Two test suites + offline hidden-test grading architecture
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 10)
-    ax.axis("off")
-    ax.set_title("(a) Task suites & offline hidden-test grading", fontsize=8.3, pad=7)
+    ax_l.set_xticks(x)
+    ax_l.set_xticklabels(labels)
+    ax_l.set_ylim(0, 44)
+    ax_l.set_yticks([0, 10, 20, 30, 40])
+    ax_l.set_ylabel("Prompt tokens saved at 10x clean (%)")
+    ax_l.set_title("(a) Savings Hold & Grow on Hard Tasks", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="y")
+    ax_l.legend(frameon=False, loc="upper left", fontsize=7.5)
 
-    def _card(x: float, y: float, w: float, h: float, title: str, body: str, fc: str) -> None:
-        rect = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.12,rounding_size=0.18",
-            facecolor=fc,
-            edgecolor=COLOR_BLACK,
-            linewidth=0.8,
-            zorder=3,
-        )
-        ax.add_patch(rect)
-        ax.text(x + 0.22, y + h - 0.28, title, ha="left", va="top", fontsize=6.55, fontweight="bold", color=COLOR_BLACK, zorder=4)
-        ax.text(x + 0.22, y + h - 0.74, body, ha="left", va="top", fontsize=5.85, color="#222222", linespacing=1.22, zorder=4)
+    contracts = [
+        ("test_dec007_active_signing_headers_and_version", "Signing headers (DEC-007)"),
+        ("test_dec008_retry_policy_rejects_unagreed_v4_425_and_stale_extra", "Retry codes & backoff (DEC-008)"),
+        ("test_dec006_all_four_redaction_keys_and_exception_secret_scrub", "4 secret redaction keys (DEC-006)"),
+        ("test_dec008_same_timestamp_export_tiebreak_and_full_redaction", "Same-time export sort (DEC-008)"),
+        ("test_cross_module_service_to_export_integration", "3-file end-to-end wiring"),
+        ("test_dec001_002_003_core_service_rules", "Core schema & codes (DEC-001–3)"),
+        ("test_dec005_cross_tenant_isolation", "Tenant isolation (DEC-005)"),
+        ("test_dec004_idempotency_before_parent_check", "Duplicate-ID order (DEC-004)"),
+    ]
+    mat = np.zeros((len(contracts), len(ARMS)), dtype=int)
+    codex_hard = summary["by_model"]["gpt-5.3-codex"]["hard"]["by_arm"]
+    for j, arm in enumerate(ARMS):
+        fb = codex_hard[arm].get("failure_breakdown", {})
+        for i, (key, _) in enumerate(contracts):
+            mat[i, j] = int(fb.get(key, 0))
 
-    _card(
-        0.15,
-        7.05,
-        9.7,
-        2.55,
-        "Suite 2A: Single-Module Tasks (t1, t2; 240 runs)",
-        "• t1: service.py only (domain rules DEC-001..005)\n"
-        "• t2: audit.py + delivery.py (DEC-006..008)\n"
-        "• 60 tasks/arm x 4 arms on claude-opus-5.5 (high).",
-        "#EBF5FB",
-    )
-    _card(
-        0.15,
-        3.65,
-        9.7,
-        2.85,
-        "Suite 2B: Hard 3-Module (t3_hard; 156 runs)",
-        "• 1 zero-spoiler ticket builds all 3 modules end-to-end.\n"
-        "• 8 hidden pytest contracts + 6 explicit stale-doc traps\n"
-        "  (Q2 header/retry codes, Nov 2 HTTP 425 draft, 4th key).\n"
-        "• 30-repo sweep (Codex 5.3) + 6-repo 4-model ladder.",
-        "#FEF5E7",
-    )
-    _card(
-        0.15,
-        0.20,
-        9.7,
-        2.75,
-        "Offline Grading Gate (zero test leakage)",
-        "1. Solver container runs with NO grading tests present.\n"
-        "2. Capture git diff -> fresh --network=none container.\n"
-        "3. Apply patch -> inject test_eval_t3_hard.py -> pytest -v.\n"
-        "   Deterministic PASS/FAIL per contract (no LLM judge).",
-        "#E8F8F5",
-    )
-
-    for y_start, y_end in [(7.05, 6.55), (3.65, 3.00)]:
-        ax.annotate(
-            "",
-            xy=(5.0, y_end),
-            xytext=(5.0, y_start),
-            arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.9, mutation_scale=8),
-            zorder=5,
-        )
-
-    # ------------------------------------------------------------------
-    # Panel B: 8-contract x 4-arm heatmap on Codex 5.3 (30 repos)
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
-        "contract_scale", ["#C0392B", "#E67E22", "#F7DC6F", "#ABEBC6", "#52BE80"]
-    )
-    ax.imshow(mat, cmap=cmap, vmin=0, vmax=30, aspect="auto")
-
-    for r_idx in range(len(test_order)):
-        for c_idx in range(len(ARMS)):
-            val = mat[r_idx, c_idx]
-            txt_color = "#FFFFFF" if val <= 5 else COLOR_BLACK
-            ax.text(
-                c_idx,
-                r_idx,
-                f"{val}/30",
+    im = ax_r.imshow(mat, cmap="YlOrRd", vmin=0, vmax=30, aspect="auto")
+    for i in range(len(contracts)):
+        for j in range(len(ARMS)):
+            v = mat[i, j]
+            ax_r.text(
+                j,
+                i,
+                str(v),
                 ha="center",
                 va="center",
-                fontsize=6.7,
-                fontweight="bold" if val in (0, 30) else "normal",
-                color=txt_color,
+                fontsize=7.8,
+                fontweight="bold" if v > 0 else "normal",
+                color="white" if v >= 16 else COLOR_BLACK,
             )
 
-    ax.set_xticks(np.arange(len(ARMS)))
-    ax.set_xticklabels([ARM_SHORT[a] for a in ARMS], fontsize=7.0)
-    ax.set_yticks(np.arange(len(test_order)))
-    ax.set_yticklabels([lbl for _, lbl in test_order], fontsize=6.6)
-    ax.set_xticks(np.arange(-0.5, len(ARMS), 1), minor=True)
-    ax.set_yticks(np.arange(-0.5, len(test_order), 1), minor=True)
-    ax.grid(which="minor", color=COLOR_BLACK, linestyle="-", linewidth=0.55)
-    ax.tick_params(which="minor", bottom=False, left=False)
-    ax.set_xlabel("Compression arm (* = tests stale-doc trap)", fontsize=7.0)
-    ax.set_title("(b) Per-contract passes on Codex 5.3 (30 repos)", fontsize=8.3, pad=7)
+    ax_r.set_xticks(np.arange(len(ARMS)))
+    ax_r.set_xticklabels([ARM_SHORT[a] for a in ARMS])
+    ax_r.set_yticks(np.arange(len(contracts)))
+    ax_r.set_yticklabels([c[1] for c in contracts], fontsize=7.5)
+    ax_r.set_xlabel("Doc version (Codex fails of 30; Opus & Gemini = 0 fails)")
+    ax_r.set_title("(b) Why Codex Failed on Hard Tasks (Before -> 10x)", loc="left", pad=8)
+    for spine in ax_r.spines.values():
+        spine.set_color(COLOR_BLACK)
+        spine.set_linewidth(0.75)
 
-    fig.savefig(out_path, format="pdf")
-    plt.close(fig)
+    cbar = fig.colorbar(im, ax=ax_r, fraction=0.045, pad=0.03)
+    cbar.set_label("Failed repos (of 30)", fontsize=7.6)
+    cbar.ax.tick_params(labelsize=7.4)
+
+    fig.tight_layout(w_pad=1.8)
+    return save_pdf(fig, "fig5_hard_stress.pdf")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    """Generate all seven vector PDF figures and print verification paths."""
-    configure_matplotlib()
-    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    curve_entries, runs_by_arm = load_experiment_data()
-
+    """Regenerate all 7 vector PDF figures from the unified 3-model parity dataset."""
+    configure_style()
+    summary, manifest_by_arm = load_data()
     outputs = [
-        ("fig1_pipeline.pdf", lambda p: build_fig1_pipeline(p)),
-        ("fig_methods_corpus.pdf", lambda p: build_fig_methods_corpus(p)),
-        ("fig_methods_tests.pdf", lambda p: build_fig_methods_tests(p)),
-        ("fig2_frontier.pdf", lambda p: build_fig2_frontier(curve_entries, runs_by_arm, p)),
-        ("fig3_tiers.pdf", lambda p: build_fig3_tiers(runs_by_arm, p)),
-        ("fig4_cases.pdf", lambda p: build_fig4_cases(runs_by_arm, p)),
-        ("fig5_hard_stress.pdf", lambda p: build_fig5_hard_stress(p)),
+        build_fig1_pipeline(),
+        build_fig_methods_corpus(manifest_by_arm),
+        build_fig_methods_tests(),
+        build_fig2_frontier(summary),
+        build_fig3_tiers(summary, manifest_by_arm),
+        build_fig4_cases(summary),
+        build_fig5_hard_stress(summary),
     ]
-    for filename, builder in outputs:
-        dest = FIGURES_DIR / filename
-        builder(dest)
-        print(f"Wrote {dest} ({dest.stat().st_size:,} bytes)")
+    for path in outputs:
+        print(f"Wrote {path} ({path.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

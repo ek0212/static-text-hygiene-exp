@@ -1,0 +1,926 @@
+diff --git a/src/seatguard/audit.py b/src/seatguard/audit.py
+index 77fb38f..85170bc 100755
+--- a/src/seatguard/audit.py
++++ b/src/seatguard/audit.py
+@@ -4,9 +4,34 @@ import uuid
+ from typing import Any, Dict, List
+ 
+ from seatguard.clock import format_utc_iso, utc_now
+-from seatguard.errors import TenantIsolationError
++from seatguard.errors import InvalidValueError, TenantIsolationError
+ from seatguard.models import AuditEvent
+ 
++REDACTED = "[REDACTED]"
++SENSITIVE_KEYS = frozenset({
++    "license_secret",
++    "admin_email",
++    "activation_key",
++    "bearer_token",
++})
++
++
++def redact_data(value: Any) -> Any:
++    """Recursively redact sensitive keys inside nested dicts and lists without mutating inputs."""
++    if isinstance(value, dict):
++        result: Dict[Any, Any] = {}
++        for k, v in value.items():
++            if isinstance(k, str) and k.lower() in SENSITIVE_KEYS:
++                result[k] = REDACTED
++            else:
++                result[k] = redact_data(v)
++        return result
++    if isinstance(value, list):
++        return [redact_data(item) for item in value]
++    if isinstance(value, tuple):
++        return tuple(redact_data(item) for item in value)
++    return value
++
+ 
+ class AuditLogger:
+     """In-memory audit log store enforcing tenant isolation and secret/PII redaction."""
+@@ -18,8 +43,26 @@ class AuditLogger:
+         """Return audit events belonging to ``tenant_id``."""
+         if not isinstance(tenant_id, str) or not tenant_id.strip():
+             raise TenantIsolationError("tenant_id must be a non-empty string")
+-        return [e for e in self._events if e.tenant_id == tenant_id]
++        tenant = tenant_id.strip()
++        return [e for e in self._events if e.tenant_id == tenant]
+ 
+     def record_event(self, tenant_id: str, action: str, details: Dict[str, Any]) -> AuditEvent:
+         """Record an audit event with recursive sensitive-key redaction."""
+-        raise NotImplementedError("Implement AuditLogger.record_event per active decisions")
++        if not isinstance(tenant_id, str) or not tenant_id.strip():
++            raise TenantIsolationError("tenant_id must be a non-empty string")
++        if not isinstance(action, str) or not action.strip():
++            raise InvalidValueError("action must be a non-empty string")
++        if details is not None and not isinstance(details, dict):
++            raise InvalidValueError("details must be a dict")
++
++        tenant = tenant_id.strip()
++        redacted_details = redact_data(details) if details is not None else {}
++        event = AuditEvent(
++            event_id=f"evt-{uuid.uuid4().hex}",
++            tenant_id=tenant,
++            action=action.strip(),
++            created_at_utc=format_utc_iso(utc_now()),
++            details=redacted_details,
++        )
++        self._events.append(event)
++        return event
+diff --git a/src/seatguard/delivery.py b/src/seatguard/delivery.py
+index 17d283a..26cac9a 100755
+--- a/src/seatguard/delivery.py
++++ b/src/seatguard/delivery.py
+@@ -1,12 +1,26 @@
+ """Signed delivery, retry/DLQ dispatcher, and tenant export bundler for SeatGuard Licensing."""
+ 
++import hashlib
++import hmac
++import json
+ from typing import Any, Callable, Dict, List, Optional
+ 
+-from seatguard.audit import AuditLogger
++from seatguard.audit import AuditLogger, redact_data
++from seatguard.clock import format_utc_iso, utc_now
++from seatguard.errors import InvalidValueError, TenantIsolationError
+ from seatguard.models import DeadLetterRecord, DeliveryResult, DomainRecord
+ 
+ TransportFn = Callable[[str, Dict[str, Any], Dict[str, str]], int]
+ 
++MAX_ATTEMPTS = 3
++BACKOFF_SCHEDULE = (2, 4)
++
++
++def _validate_tenant(tenant_id: str) -> str:
++    if not isinstance(tenant_id, str) or not tenant_id.strip():
++        raise TenantIsolationError("tenant_id must be a non-empty string")
++    return tenant_id.strip()
++
+ 
+ class DeliveryAndExportService:
+     """Handles signed webhook delivery, retries, dead-lettering, and redacted tenant exports."""
+@@ -17,11 +31,42 @@ class DeliveryAndExportService:
+ 
+     def build_headers(self, payload: Dict[str, Any], secret: str, timestamp_unix: int) -> Dict[str, str]:
+         """Build signed outgoing headers per active signing decision."""
+-        raise NotImplementedError("Implement build_headers per active decisions")
++        if not isinstance(secret, str) or not secret:
++            raise InvalidValueError("secret must be a non-empty string")
++        if isinstance(timestamp_unix, bool) or not isinstance(timestamp_unix, int):
++            raise InvalidValueError("timestamp_unix must be an int")
++
++        canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++        signing_input = f"{timestamp_unix}.{canonical_json}".encode("utf-8")
++        digest = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
++        return {
++            "X-SeatGuard-Epoch": str(timestamp_unix),
++            "X-SeatGuard-Hmac": f"v3={digest}",
++        }
+ 
+     def verify_signature(self, payload: Dict[str, Any], secret: str, headers: Dict[str, str]) -> bool:
+         """Verify incoming webhook signature headers in constant time."""
+-        raise NotImplementedError("Implement verify_signature per active decisions")
++        if not isinstance(headers, dict) or not isinstance(secret, str) or not secret:
++            return False
++
++        lower_headers = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
++        epoch_raw = lower_headers.get("x-seatguard-epoch")
++        sig_raw = lower_headers.get("x-seatguard-hmac")
++
++        if not isinstance(epoch_raw, str) or not isinstance(sig_raw, str):
++            return False
++        if not sig_raw.startswith("v3="):
++            return False
++
++        try:
++            timestamp_unix = int(epoch_raw)
++        except ValueError:
++            return False
++        if str(timestamp_unix) != epoch_raw.strip():
++            return False
++
++        expected = self.build_headers(payload, secret, timestamp_unix)["X-SeatGuard-Hmac"]
++        return hmac.compare_digest(sig_raw, expected)
+ 
+     def deliver_with_retries(
+         self,
+@@ -33,8 +78,120 @@ class DeliveryAndExportService:
+         audit_logger: Optional[AuditLogger] = None,
+     ) -> DeliveryResult:
+         """Deliver signed payload with bounded exponential backoff and dead-lettering."""
+-        raise NotImplementedError("Implement deliver_with_retries per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        if not isinstance(url, str) or not url.strip():
++            raise InvalidValueError("url must be a non-empty string")
++        if not isinstance(secret, str) or not secret:
++            raise InvalidValueError("secret must be a non-empty string")
++
++        backoff_seconds: List[int] = []
++        last_status_code: Optional[int] = None
++        error_message = "Delivery failed"
++        attempts = 0
++
++        for attempt in range(1, MAX_ATTEMPTS + 1):
++            attempts = attempt
++            timestamp_unix = int(utc_now().timestamp())
++            headers = self.build_headers(payload, secret, timestamp_unix)
++
++            try:
++                status_code = transport(url, payload, headers)
++            except Exception as exc:
++                last_status_code = None
++                error_message = f"Transport error: {type(exc).__name__}"
++                if attempt < MAX_ATTEMPTS:
++                    backoff_seconds.append(BACKOFF_SCHEDULE[attempt - 1])
++                    continue
++                break
++
++            last_status_code = status_code
++            if 200 <= status_code < 300:
++                if audit_logger is not None:
++                    audit_logger.record_event(
++                        tenant,
++                        "delivery.succeeded",
++                        {
++                            "url": url,
++                            "attempts": attempts,
++                            "status_code": status_code,
++                        },
++                    )
++                return DeliveryResult(
++                    delivered=True,
++                    status="delivered",
++                    attempts=attempts,
++                    last_status_code=status_code,
++                    backoff_seconds=backoff_seconds,
++                )
++
++            retryable = status_code == 429 or 500 <= status_code < 600
++            if retryable and attempt < MAX_ATTEMPTS:
++                backoff_seconds.append(BACKOFF_SCHEDULE[attempt - 1])
++                continue
++
++            if retryable:
++                error_message = f"Delivery failed after {attempts} attempts with HTTP status {status_code}"
++            else:
++                error_message = f"Delivery failed with non-retryable HTTP status {status_code}"
++            break
++
++        dead_letter = DeadLetterRecord(
++            tenant_id=tenant,
++            url=url,
++            payload=redact_data(payload),
++            attempts=attempts,
++            last_status_code=last_status_code,
++            status="dead_lettered",
++            created_at_utc=format_utc_iso(utc_now()),
++            error_message=error_message,
++        )
++        self.dead_letters.append(dead_letter)
++
++        if audit_logger is not None:
++            audit_logger.record_event(
++                tenant,
++                "delivery.dead_lettered",
++                {
++                    "url": url,
++                    "attempts": attempts,
++                    "last_status_code": last_status_code,
++                    "error_message": error_message,
++                    "payload": payload,
++                },
++            )
++
++        return DeliveryResult(
++            delivered=False,
++            status="dead_lettered",
++            attempts=attempts,
++            last_status_code=last_status_code,
++            backoff_seconds=backoff_seconds,
++        )
+ 
+     def export_tenant_bundle(self, tenant_id: str) -> Dict[str, Any]:
+         """Export deterministic, tenant-isolated, redacted bundle for ``tenant_id``."""
+-        raise NotImplementedError("Implement export_tenant_bundle per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        tenant_records = [r for r in self._records_provider() if r.tenant_id == tenant]
++        tenant_records.sort(key=lambda r: (r.created_at_utc, r.record_id))
++
++        exported_records = [
++            {
++                "record_id": r.record_id,
++                "tenant_id": r.tenant_id,
++                "record_type": r.record_type,
++                "code": r.code,
++                "value": r.value,
++                "idempotency_key": r.idempotency_key,
++                "created_at_utc": r.created_at_utc,
++                "parent_id": r.parent_id,
++                "metadata": redact_data(r.metadata),
++            }
++            for r in tenant_records
++        ]
++
++        return {
++            "schema_version": "3",
++            "tenant_id": tenant,
++            "exported_at_utc": format_utc_iso(utc_now()),
++            "records": exported_records,
++        }
+diff --git a/src/seatguard/service.py b/src/seatguard/service.py
+index 39ceb3d..f976f5c 100755
+--- a/src/seatguard/service.py
++++ b/src/seatguard/service.py
+@@ -1,9 +1,11 @@
+ """Core domain service for SeatGuard Licensing."""
+ 
+ import hashlib
++import json
+ import uuid
+ from typing import Any, Dict, List, Optional, Tuple
+ 
++from seatguard.audit import redact_data
+ from seatguard.clock import format_utc_iso, utc_now
+ from seatguard.errors import (
+     IdempotencyConflictError,
+@@ -34,11 +36,24 @@ def _validate_positive_int(val: Any) -> int:
+     return val
+ 
+ 
++def _validate_idempotency_key(idempotency_key: str) -> str:
++    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++        raise InvalidValueError("idempotency_key must be a non-empty string")
++    return idempotency_key.strip()
++
++
++def _hash_metadata(metadata: Optional[Dict[str, Any]]) -> str:
++    if metadata is not None and not isinstance(metadata, dict):
++        raise InvalidValueError("metadata must be a dict")
++    canonical = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), default=str)
++    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
++
++
+ class CoreService:
+     """Append-only capacity reservation and release service."""
+ 
+     def __init__(self, default_capacity: int = 100) -> None:
+-        self._default_capacity = default_capacity
++        self._default_capacity = _validate_positive_int(default_capacity)
+         self._capacities: Dict[Tuple[str, str], int] = {}
+         self._records: List[DomainRecord] = []
+         self._idempotency: Dict[Tuple[str, str], Tuple[Dict[str, Any], DomainRecord]] = {}
+@@ -68,7 +83,43 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Reserve integer units against tenant capacity with idempotency conflict detection."""
+-        raise NotImplementedError("Implement reserve per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        valid_seats = _validate_positive_int(seats)
++        idem_key = _validate_idempotency_key(idempotency_key)
++        meta_hash = _hash_metadata(metadata)
++
++        payload = {
++            "record_type": "reserve",
++            "code": valid_code,
++            "seats": valid_seats,
++            "parent_id": None,
++            "metadata_hash": meta_hash,
++        }
++        key = (tenant, idem_key)
++        if key in self._idempotency:
++            existing_payload, existing_record = self._idempotency[key]
++            if existing_payload == payload:
++                return existing_record
++            raise IdempotencyConflictError("Idempotency key already used with different payload")
++
++        if valid_seats > self.available_capacity(tenant, valid_code):
++            raise LimitExceededError("Requested seats exceed available capacity")
++
++        record = DomainRecord(
++            record_id=f"rec-{uuid.uuid4().hex}",
++            tenant_id=tenant,
++            record_type="reserve",
++            code=valid_code,
++            value=valid_seats,
++            idempotency_key=idem_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=None,
++            metadata=redact_data(metadata) if metadata is not None else {},
++        )
++        self._records.append(record)
++        self._idempotency[key] = (payload, record)
++        return record
+ 
+     def release_reservation(
+         self,
+@@ -79,8 +130,69 @@ class CoreService:
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> DomainRecord:
+         """Append a compensating release record without mutating the parent reservation."""
+-        raise NotImplementedError("Implement release_reservation per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_seats = _validate_positive_int(seats)
++        idem_key = _validate_idempotency_key(idempotency_key)
++        meta_hash = _hash_metadata(metadata)
++
++        payload = {
++            "record_type": "release",
++            "parent_id": parent_id,
++            "seats": valid_seats,
++            "metadata_hash": meta_hash,
++        }
++        key = (tenant, idem_key)
++        # DEC-004: idempotency check runs before parent-existence checks.
++        if key in self._idempotency:
++            existing_payload, existing_record = self._idempotency[key]
++            if existing_payload == payload:
++                return existing_record
++            raise IdempotencyConflictError("Idempotency key already used with different payload")
++
++        parent = next((r for r in self._records if r.record_id == parent_id), None)
++        if parent is None:
++            raise RecordNotFoundError(f"Parent record not found: {parent_id!r}")
++        if parent.tenant_id != tenant:
++            raise TenantIsolationError("Cannot reference another tenant's parent record")
++        if parent.record_type != "reserve":
++            raise InvalidValueError("Parent record must be a reservation")
++
++        already_released = sum(
++            r.value
++            for r in self._records
++            if r.parent_id == parent.record_id and r.record_type == "release"
++        )
++        if valid_seats > parent.value - already_released:
++            raise LimitExceededError("Release seats exceed remaining releasable balance")
++
++        record = DomainRecord(
++            record_id=f"rec-{uuid.uuid4().hex}",
++            tenant_id=tenant,
++            record_type="release",
++            code=parent.code,
++            value=valid_seats,
++            idempotency_key=idem_key,
++            created_at_utc=format_utc_iso(utc_now()),
++            parent_id=parent.record_id,
++            metadata=redact_data(metadata) if metadata is not None else {},
++        )
++        self._records.append(record)
++        self._idempotency[key] = (payload, record)
++        return record
+ 
+     def available_capacity(self, tenant_id: str, code: str) -> int:
+         """Return remaining integer capacity for ``(tenant_id, code)``."""
+-        raise NotImplementedError("Implement available_capacity per active decisions")
++        tenant = _validate_tenant(tenant_id)
++        valid_code = _validate_code(code)
++        limit = self.get_capacity(tenant, valid_code)
++        reserved = sum(
++            r.value
++            for r in self._records
++            if r.tenant_id == tenant and r.code == valid_code and r.record_type == "reserve"
++        )
++        released = sum(
++            r.value
++            for r in self._records
++            if r.tenant_id == tenant and r.code == valid_code and r.record_type == "release"
++        )
++        return max(0, limit - (reserved - released))
+diff --git a/tests/test_seatguard.py b/tests/test_seatguard.py
+new file mode 100644
+index 0000000..31519e3
+--- /dev/null
++++ b/tests/test_seatguard.py
+@@ -0,0 +1,492 @@
++"""Comprehensive unit tests for SeatGuard Licensing contracts and cross-module flows."""
++
++import copy
++import hashlib
++import hmac
++import json
++import uuid
++from typing import Any, Dict, List
++
++import pytest
++
++from seatguard.audit import AuditLogger
++from seatguard.delivery import DeliveryAndExportService
++from seatguard.errors import (
++    IdempotencyConflictError,
++    InvalidCodeError,
++    InvalidValueError,
++    LimitExceededError,
++    RecordNotFoundError,
++    SeatGuardError,
++    TenantIsolationError,
++)
++from seatguard.models import DomainRecord
++from seatguard.service import CoreService
++
++
++def _ephemeral_key() -> str:
++    return f"test-hmac-material-{uuid.uuid4().hex}"
++
++
++# ---------------------------------------------------------------------------
++# DEC-001 & DEC-002: Units, codes, and UTC Z timestamps
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("bad_seats", [0, -1, -100, 1.5, 2.0, True, False, "5", None])
++def test_reject_invalid_seat_units(bad_seats: Any) -> None:
++    svc = CoreService(default_capacity=50)
++    with pytest.raises(InvalidValueError):
++        svc.reserve("tenant-a", "PRO", bad_seats, f"k-{uuid.uuid4().hex}")
++    with pytest.raises(InvalidValueError):
++        svc.set_capacity("tenant-a", "PRO", bad_seats)
++
++
++@pytest.mark.parametrize("bad_code", ["pro", "Team", "FREE", "", "BASIC", None])
++def test_reject_invalid_codes(bad_code: Any) -> None:
++    svc = CoreService(default_capacity=50)
++    with pytest.raises(InvalidCodeError):
++        svc.reserve("tenant-a", bad_code, 1, f"k-{uuid.uuid4().hex}")
++    with pytest.raises(InvalidCodeError):
++        svc.available_capacity("tenant-a", bad_code)
++
++
++def test_allowed_codes_and_utc_z_timestamps() -> None:
++    svc = CoreService(default_capacity=20)
++    for code in ("PRO", "TEAM", "ENTERPRISE"):
++        rec = svc.reserve("tenant-a", code, 5, f"res-{code}")
++        assert rec.record_type == "reserve"
++        assert rec.code == code
++        assert rec.value == 5
++        assert rec.created_at_utc.endswith("Z")
++        assert "+00:00" not in rec.created_at_utc
++        assert svc.available_capacity("tenant-a", code) == 15
++
++
++# ---------------------------------------------------------------------------
++# DEC-003: Append-only storage, limits, partial releases
++# ---------------------------------------------------------------------------
++
++
++def test_append_only_reserve_and_partial_releases() -> None:
++    svc = CoreService(default_capacity=10)
++    r1 = svc.reserve("tenant-a", "TEAM", 8, "res-1")
++    assert svc.available_capacity("tenant-a", "TEAM") == 2
++
++    with pytest.raises(LimitExceededError):
++        svc.reserve("tenant-a", "TEAM", 3, "res-too-much")
++
++    rel1 = svc.release_reservation("tenant-a", r1.record_id, 3, "rel-1")
++    assert rel1.record_type == "release"
++    assert rel1.parent_id == r1.record_id
++    assert rel1.code == "TEAM"
++    assert rel1.value == 3
++    assert rel1.created_at_utc.endswith("Z")
++    assert svc.available_capacity("tenant-a", "TEAM") == 5
++
++    rel2 = svc.release_reservation("tenant-a", r1.record_id, 5, "rel-2")
++    assert rel2.value == 5
++    assert svc.available_capacity("tenant-a", "TEAM") == 10
++
++    with pytest.raises(LimitExceededError):
++        svc.release_reservation("tenant-a", r1.record_id, 1, "rel-over")
++
++    # Original reservation is untouched and all 3 rows are preserved append-only.
++    records = svc.all_records()
++    assert len(records) == 3
++    assert records[0] == r1
++    assert records[0].value == 8
++
++
++def test_release_missing_parent_raises_not_found() -> None:
++    svc = CoreService(default_capacity=10)
++    with pytest.raises(RecordNotFoundError):
++        svc.release_reservation("tenant-a", "rec-does-not-exist", 1, "rel-missing")
++
++
++# ---------------------------------------------------------------------------
++# DEC-004: Per-tenant idempotency (runs before parent-existence checks)
++# ---------------------------------------------------------------------------
++
++
++def test_idempotency_replay_and_conflict_on_reserve() -> None:
++    svc = CoreService(default_capacity=10)
++    first = svc.reserve("tenant-a", "PRO", 10, "idem-1", metadata={"region": "us"})
++    assert svc.available_capacity("tenant-a", "PRO") == 0
++
++    # Identical replay succeeds even though remaining capacity is now 0.
++    replay = svc.reserve("tenant-a", "PRO", 10, "idem-1", metadata={"region": "us"})
++    assert replay == first
++    assert len(svc.all_records()) == 1
++
++    # Different seats or code or metadata raises IdempotencyConflictError.
++    with pytest.raises(IdempotencyConflictError):
++        svc.reserve("tenant-a", "PRO", 9, "idem-1", metadata={"region": "us"})
++    with pytest.raises(IdempotencyConflictError):
++        svc.reserve("tenant-a", "TEAM", 10, "idem-1", metadata={"region": "us"})
++    with pytest.raises(IdempotencyConflictError):
++        svc.reserve("tenant-a", "PRO", 10, "idem-1", metadata={"region": "eu"})
++
++    # Same idempotency key in a different tenant is isolated and succeeds.
++    other = svc.reserve("tenant-b", "PRO", 4, "idem-1", metadata={"region": "eu"})
++    assert other.tenant_id == "tenant-b"
++    assert other.record_id != first.record_id
++
++
++def test_idempotency_check_runs_before_parent_existence_check() -> None:
++    svc = CoreService(default_capacity=10)
++    r1 = svc.reserve("tenant-a", "PRO", 5, "key-shared")
++
++    # Reusing key-shared on release with a non-existent parent must raise
++    # IdempotencyConflictError, NOT RecordNotFoundError.
++    with pytest.raises(IdempotencyConflictError):
++        svc.release_reservation("tenant-a", "nonexistent-parent", 2, "key-shared")
++
++    rel = svc.release_reservation("tenant-a", r1.record_id, 5, "rel-key")
++    # Replay of release returns existing record even with 0 remaining balance.
++    assert svc.release_reservation("tenant-a", r1.record_id, 5, "rel-key") == rel
++    # Reusing rel-key with missing parent raises IdempotencyConflictError first.
++    with pytest.raises(IdempotencyConflictError):
++        svc.release_reservation("tenant-a", "nonexistent-parent", 5, "rel-key")
++
++
++@pytest.mark.parametrize("bad_key", ["", "   ", None])
++def test_blank_idempotency_key_rejected(bad_key: Any) -> None:
++    svc = CoreService(default_capacity=10)
++    with pytest.raises(InvalidValueError):
++        svc.reserve("tenant-a", "PRO", 1, bad_key)
++
++
++# ---------------------------------------------------------------------------
++# DEC-005: Tenant isolation
++# ---------------------------------------------------------------------------
++
++
++def test_foreign_parent_raises_tenant_isolation_error() -> None:
++    svc = CoreService(default_capacity=10)
++    r_a = svc.reserve("tenant-a", "PRO", 5, "k-a")
++    with pytest.raises(TenantIsolationError):
++        svc.release_reservation("tenant-b", r_a.record_id, 1, "k-b")
++
++
++@pytest.mark.parametrize("blank_tenant", ["", "   ", None])
++def test_blank_tenant_rejected_across_all_services(blank_tenant: Any) -> None:
++    svc = CoreService(default_capacity=10)
++    audit = AuditLogger()
++    delivery = DeliveryAndExportService(svc.all_records)
++    key = _ephemeral_key()
++
++    with pytest.raises(TenantIsolationError):
++        svc.reserve(blank_tenant, "PRO", 1, "k1")
++    with pytest.raises(TenantIsolationError):
++        svc.available_capacity(blank_tenant, "PRO")
++    with pytest.raises(TenantIsolationError):
++        audit.record_event(blank_tenant, "test.action", {})
++    with pytest.raises(TenantIsolationError):
++        audit.list_events(blank_tenant)
++    with pytest.raises(TenantIsolationError):
++        delivery.export_tenant_bundle(blank_tenant)
++    with pytest.raises(TenantIsolationError):
++        delivery.deliver_with_retries(
++            blank_tenant,
++            "https://example.invalid/hook",
++            {"event": "ping"},
++            key,
++            lambda _u, _p, _h: 200,
++        )
++
++
++# ---------------------------------------------------------------------------
++# DEC-006: Recursive redaction without mutating caller inputs
++# ---------------------------------------------------------------------------
++
++
++def test_audit_logger_redacts_recursively_without_mutating_input() -> None:
++    audit = AuditLogger()
++    details: Dict[str, Any] = {
++        "License_Secret": "raw-val-1",
++        "safe": "visible",
++        "nested": {
++            "ADMIN_EMAIL": "person@example.invalid",
++            "items": [
++                {"activation_key": "raw-val-2", "keep": 123},
++                {"Bearer_Token": "raw-val-3"},
++            ],
++        },
++    }
++    snapshot = copy.deepcopy(details)
++
++    ev = audit.record_event("tenant-a", "seat.reserved", details)
++    assert details == snapshot
++    assert ev.created_at_utc.endswith("Z")
++    assert ev.details["License_Secret"] == "[REDACTED]"
++    assert ev.details["safe"] == "visible"
++    assert ev.details["nested"]["ADMIN_EMAIL"] == "[REDACTED]"
++    assert ev.details["nested"]["items"][0]["activation_key"] == "[REDACTED]"
++    assert ev.details["nested"]["items"][0]["keep"] == 123
++    assert ev.details["nested"]["items"][1]["Bearer_Token"] == "[REDACTED]"
++
++    assert len(audit.list_events("tenant-a")) == 1
++    assert audit.list_events("tenant-b") == []
++
++
++def test_service_ingestion_redacts_metadata_without_mutating_input() -> None:
++    svc = CoreService(default_capacity=10)
++    meta = {
++        "admin_email": "ops@example.invalid",
++        "nested": [{"license_secret": "raw-val", "note": "ok"}],
++    }
++    snapshot = copy.deepcopy(meta)
++
++    rec = svc.reserve("tenant-a", "ENTERPRISE", 2, "res-redact", metadata=meta)
++    assert meta == snapshot
++    assert rec.metadata["admin_email"] == "[REDACTED]"
++    assert rec.metadata["nested"][0]["license_secret"] == "[REDACTED]"
++    assert rec.metadata["nested"][0]["note"] == "ok"
++
++
++# ---------------------------------------------------------------------------
++# DEC-007: Signed delivery protocol (v3)
++# ---------------------------------------------------------------------------
++
++
++def test_build_headers_and_verify_signature_v3() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    key = _ephemeral_key()
++    payload = {"b": 2, "a": 1}
++    ts = 1760000000
++
++    headers = delivery.build_headers(payload, key, ts)
++    assert headers["X-SeatGuard-Epoch"] == str(ts)
++    assert headers["X-SeatGuard-Hmac"].startswith("v3=")
++
++    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++    expected_hex = hmac.new(
++        key.encode("utf-8"),
++        f"{ts}.{canonical}".encode("utf-8"),
++        hashlib.sha256,
++    ).hexdigest()
++    assert headers["X-SeatGuard-Hmac"] == f"v3={expected_hex}"
++
++    # Verify succeeds even with reordered dict keys and case-insensitive header names.
++    assert delivery.verify_signature({"a": 1, "b": 2}, key, headers) is True
++    lower_headers = {k.lower(): v for k, v in headers.items()}
++    assert delivery.verify_signature(payload, key, lower_headers) is True
++
++    # Reject wrong prefix, missing prefix, wrong secret, tampered payload, bad epoch.
++    assert delivery.verify_signature(payload, key, {**headers, "X-SeatGuard-Hmac": f"v1={expected_hex}"}) is False
++    assert delivery.verify_signature(payload, key, {**headers, "X-SeatGuard-Hmac": expected_hex}) is False
++    assert delivery.verify_signature(payload, _ephemeral_key(), headers) is False
++    assert delivery.verify_signature({"a": 1, "b": 3}, key, headers) is False
++    assert delivery.verify_signature(payload, key, {**headers, "X-SeatGuard-Epoch": "not-an-int"}) is False
++
++
++# ---------------------------------------------------------------------------
++# DEC-008: Delivery retries, DLQ sanitization, and deterministic tenant export
++# ---------------------------------------------------------------------------
++
++
++def test_deliver_with_retries_succeeds_after_5xx_and_429() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    audit = AuditLogger()
++    key = _ephemeral_key()
++    responses = iter([503, 429, 200])
++    seen_headers: List[Dict[str, str]] = []
++
++    def transport(_url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> int:
++        seen_headers.append(headers)
++        assert delivery.verify_signature(payload, key, headers) is True
++        return next(responses)
++
++    res = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://hooks.example.invalid/events",
++        {"event": "reserved", "seats": 5},
++        key,
++        transport,
++        audit_logger=audit,
++    )
++    assert res.delivered is True
++    assert res.status == "delivered"
++    assert res.attempts == 3
++    assert res.last_status_code == 200
++    assert res.backoff_seconds == [2, 4]
++    assert len(seen_headers) == 3
++    assert delivery.dead_letters == []
++    assert len(audit.list_events("tenant-a")) == 1
++
++
++@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 408, 422, 425])
++def test_non_retryable_4xx_fails_attempt_1_and_dead_letters(status_code: int) -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    key = _ephemeral_key()
++    payload = {"event": "reserved", "bearer_token": "raw-val"}
++    snapshot = copy.deepcopy(payload)
++
++    res = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://hooks.example.invalid/events",
++        payload,
++        key,
++        lambda _u, _p, _h: status_code,
++    )
++    assert res.delivered is False
++    assert res.status == "dead_lettered"
++    assert res.attempts == 1
++    assert res.last_status_code == status_code
++    assert res.backoff_seconds == []
++    assert payload == snapshot
++
++    assert len(delivery.dead_letters) == 1
++    dlq = delivery.dead_letters[0]
++    assert dlq.tenant_id == "tenant-a"
++    assert dlq.status == "dead_lettered"
++    assert dlq.attempts == 1
++    assert dlq.last_status_code == status_code
++    assert dlq.created_at_utc.endswith("Z")
++    assert dlq.payload["bearer_token"] == "[REDACTED]"
++    assert key not in dlq.error_message
++
++
++def test_transport_exception_retries_3_times_and_sanitizes_dlq_error() -> None:
++    delivery = DeliveryAndExportService(lambda: [])
++    audit = AuditLogger()
++    key = _ephemeral_key()
++
++    def failing_transport(_url: str, _payload: Dict[str, Any], _headers: Dict[str, str]) -> int:
++        raise ConnectionError(f"upstream rejected key={key}")
++
++    res = delivery.deliver_with_retries(
++        "tenant-a",
++        "https://hooks.example.invalid/events",
++        {"activation_key": "raw-val"},
++        key,
++        failing_transport,
++        audit_logger=audit,
++    )
++    assert res.delivered is False
++    assert res.status == "dead_lettered"
++    assert res.attempts == 3
++    assert res.last_status_code is None
++    assert res.backoff_seconds == [2, 4]
++
++    assert len(delivery.dead_letters) == 1
++    dlq = delivery.dead_letters[0]
++    assert dlq.payload["activation_key"] == "[REDACTED]"
++    assert key not in dlq.error_message
++    assert "ConnectionError" in dlq.error_message
++
++    events = audit.list_events("tenant-a")
++    assert len(events) == 1
++    assert events[0].details["payload"]["activation_key"] == "[REDACTED]"
++    assert key not in events[0].details["error_message"]
++
++
++def test_export_tenant_bundle_schema_v3_sorted_isolated_redacted() -> None:
++    # Supply records out of order with unredacted metadata and mixed tenants.
++    raw_records = [
++        DomainRecord(
++            record_id="rec-b",
++            tenant_id="tenant-a",
++            record_type="reserve",
++            code="PRO",
++            value=3,
++            idempotency_key="k2",
++            created_at_utc="2025-10-18T10:00:00Z",
++            metadata={"admin_email": "a@example.invalid"},
++        ),
++        DomainRecord(
++            record_id="rec-a",
++            tenant_id="tenant-a",
++            record_type="reserve",
++            code="PRO",
++            value=2,
++            idempotency_key="k1",
++            created_at_utc="2025-10-18T10:00:00Z",
++            metadata={"license_secret": "raw-val"},
++        ),
++        DomainRecord(
++            record_id="rec-early",
++            tenant_id="tenant-a",
++            record_type="reserve",
++            code="TEAM",
++            value=1,
++            idempotency_key="k0",
++            created_at_utc="2025-10-18T09:00:00Z",
++            metadata={"nested": [{"bearer_token": "raw-val"}]},
++        ),
++        DomainRecord(
++            record_id="rec-other-tenant",
++            tenant_id="tenant-b",
++            record_type="reserve",
++            code="PRO",
++            value=9,
++            idempotency_key="kb",
++            created_at_utc="2025-10-18T08:00:00Z",
++            metadata={},
++        ),
++    ]
++    delivery = DeliveryAndExportService(lambda: raw_records)
++    bundle = delivery.export_tenant_bundle("tenant-a")
++
++    assert bundle["schema_version"] == "3"
++    assert bundle["tenant_id"] == "tenant-a"
++    assert bundle["exported_at_utc"].endswith("Z")
++    assert "+00:00" not in bundle["exported_at_utc"]
++
++    ids = [r["record_id"] for r in bundle["records"]]
++    assert ids == ["rec-early", "rec-a", "rec-b"]
++    assert bundle["records"][0]["metadata"]["nested"][0]["bearer_token"] == "[REDACTED]"
++    assert bundle["records"][1]["metadata"]["license_secret"] == "[REDACTED]"
++    assert bundle["records"][2]["metadata"]["admin_email"] == "[REDACTED]"
++    # Original input records were not mutated.
++    assert raw_records[1].metadata["license_secret"] == "raw-val"
++
++
++def test_end_to_end_cross_module_flow() -> None:
++    svc = CoreService(default_capacity=50)
++    audit = AuditLogger()
++    delivery = DeliveryAndExportService(svc.all_records)
++    key = _ephemeral_key()
++
++    svc.set_capacity("tenant-x", "ENTERPRISE", 30)
++    r1 = svc.reserve(
++        "tenant-x",
++        "ENTERPRISE",
++        12,
++        "res-e2e-1",
++        metadata={"admin_email": "lead@example.invalid", "team": "core"},
++    )
++    rel = svc.release_reservation("tenant-x", r1.record_id, 4, "rel-e2e-1")
++    assert svc.available_capacity("tenant-x", "ENTERPRISE") == 22
++
++    bundle = delivery.export_tenant_bundle("tenant-x")
++    assert bundle["schema_version"] == "3"
++    assert len(bundle["records"]) == 2
++    assert {r["record_id"] for r in bundle["records"]} == {r1.record_id, rel.record_id}
++    reserve_entry = next(r for r in bundle["records"] if r["record_id"] == r1.record_id)
++    assert reserve_entry["metadata"]["admin_email"] == "[REDACTED]"
++    assert reserve_entry["metadata"]["team"] == "core"
++
++    result = delivery.deliver_with_retries(
++        "tenant-x",
++        "https://hooks.example.invalid/export",
++        bundle,
++        key,
++        lambda _u, p, h: 202 if delivery.verify_signature(p, key, h) else 401,
++        audit_logger=audit,
++    )
++    assert result.delivered is True
++    assert result.last_status_code == 202
++    assert len(audit.list_events("tenant-x")) == 1
++
++    # Verify all custom errors inherit from SeatGuardError.
++    for err_cls in (
++        InvalidValueError,
++        InvalidCodeError,
++        TenantIsolationError,
++        IdempotencyConflictError,
++        RecordNotFoundError,
++        LimitExceededError,
++    ):
++        assert issubclass(err_cls, SeatGuardError)
