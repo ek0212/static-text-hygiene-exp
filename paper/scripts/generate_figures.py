@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import random
 import statistics
+import sys
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
@@ -26,6 +27,11 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bulky_exp.corpus_specs import CORPUS_30_SPECS
+from bulky_exp.v2_runner import V2_PILOT_PROJECTS
 RESULTS_DIR = REPO_ROOT / "results"
 OUTPUT_DIR = REPO_ROOT / "output" / "bulky-v2" / "claude-opus-5.5__high"
 TREATMENTS_DIR = REPO_ROOT / "bulky_v2_treatments"
@@ -962,14 +968,377 @@ def build_fig5_hard_stress(out_path: Path) -> None:
     plt.close(fig)
 
 
+def build_fig_methods_corpus(out_path: Path) -> None:
+    """Create Methods Figure: single-blueprint generation flow and complete 30-repo corpus map.
+
+    Args:
+        out_path: Destination vector PDF path.
+    """
+    fig, axes = plt.subplots(
+        1, 2, figsize=(7.0, 3.05), gridspec_kw={"width_ratios": [1.05, 1.45]}
+    )
+    plt.subplots_adjust(wspace=0.33, top=0.84, bottom=0.06, left=0.01, right=0.99)
+
+    # ------------------------------------------------------------------
+    # Panel A: Single-blueprint data & test generator schematic
+    # ------------------------------------------------------------------
+    ax = axes[0]
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, 10)
+    ax.axis("off")
+    ax.set_title("(a) Single-blueprint data & test generation", fontsize=8.1, pad=14)
+
+    def _box(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        title: str,
+        body: str,
+        facecolor: str,
+        edgecolor: str = COLOR_BLACK,
+        lw: float = 0.85,
+    ) -> None:
+        rect = patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.12,rounding_size=0.18",
+            facecolor=facecolor,
+            edgecolor=edgecolor,
+            linewidth=lw,
+            zorder=3,
+        )
+        ax.add_patch(rect)
+        ax.text(
+            x + 0.22,
+            y + h - 0.30,
+            title,
+            ha="left",
+            va="top",
+            fontsize=6.45,
+            fontweight="bold",
+            color=COLOR_BLACK,
+            zorder=4,
+        )
+        ax.text(
+            x + 0.22,
+            y + h - 0.78,
+            body,
+            ha="left",
+            va="top",
+            fontsize=5.75,
+            color="#222222",
+            linespacing=1.22,
+            zorder=4,
+        )
+
+    _box(
+        0.2,
+        7.65,
+        9.6,
+        2.05,
+        "1. ProjectSpec Blueprint (corpus_specs.py)",
+        "Defines 30 repos (6 domains x 3 clutter tiers).\n"
+        "Pins 13 active Oct rules: codes, headers, retries,\n"
+        "schema version, and 4 secret redaction keys.",
+        facecolor="#F2F4F7",
+        lw=1.0,
+    )
+
+    # Vertical bus on left fanning out to 3 synchronized generated artifacts
+    bus_x = 0.65
+    ax.plot([bus_x, bus_x], [7.65, 1.15], color=COLOR_BLACK, lw=0.9, zorder=2)
+    for target_y in [6.05, 3.60, 1.15]:
+        ax.annotate(
+            "",
+            xy=(1.25, target_y),
+            xytext=(bus_x, target_y),
+            arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.85, mutation_scale=8),
+            zorder=4,
+        )
+
+    _box(
+        1.30,
+        5.05,
+        8.5,
+        1.98,
+        "2a. Starter Python Code (corpus_code.py)",
+        "3 stub modules (service.py, audit.py, delivery.py),\n"
+        "shared models/errors, and 1 baseline smoke test.\n"
+        "Unmodified across arms (AST-verified).",
+        facecolor="#EBF5FB",
+    )
+    _box(
+        1.30,
+        2.60,
+        8.5,
+        1.98,
+        "2b. Cluttered Markdown Docs (v2_docs.py)",
+        "Active ADRs (DEC-001..008 v3) + stale Q2 trap\n"
+        "in AGENTS.md + unapproved Nov 2 HTTP 425 draft\n"
+        "+ 15, 19, or 27 .md files by clutter tier.",
+        facecolor="#FEF5E7",
+    )
+    _box(
+        1.30,
+        0.15,
+        8.5,
+        1.98,
+        "2c. Hidden pytest Suites (hard_tasks.py)",
+        "Generated from the exact same ProjectSpec.\n"
+        "Withheld during solving; injected into fresh\n"
+        "--network=none containers for offline grading.",
+        facecolor="#E8F8F5",
+    )
+
+    # ------------------------------------------------------------------
+    # Panel B: Complete 30-repository corpus matrix (6 archetypes x 5 repos)
+    # ------------------------------------------------------------------
+    ax = axes[1]
+    ax.set_xlim(-0.05, 5.05)
+    ax.set_ylim(-0.05, 6.05)
+    ax.set_title("(b) All 30 benchmark repositories (6 domains x 5 repos)", fontsize=8.3, pad=22)
+
+    arch_order = [
+        ("ledger", "Ledger"),
+        ("webhook", "Webhook"),
+        ("audit_export", "Audit export"),
+        ("inventory", "Inventory"),
+        ("ratelimit", "Rate limit"),
+        ("flags", "Feature flags"),
+    ]
+    tier_styles = {
+        "medium": ("#D6EAF8", "#2E86C1", "-"),
+        "heavy": ("#FDEBD0", "#CA6F1E", "--"),
+        "extreme": ("#FADBD8", "#B03A2E", "-"),
+    }
+    pilot_set = set(V2_PILOT_PROJECTS)
+    specs_by_arch: Dict[str, List] = {k: [] for k, _ in arch_order}
+    for sp in CORPUS_30_SPECS:
+        specs_by_arch[sp.archetype].append(sp)
+
+    for r_idx, (arch_key, _) in enumerate(arch_order):
+        row_y = 5 - r_idx
+        for c_idx, sp in enumerate(specs_by_arch[arch_key]):
+            fc, ec, ls = tier_styles[sp.bloat_tier]
+            is_pilot = sp.project_id in pilot_set
+            rect = patches.Rectangle(
+                (c_idx + 0.05, row_y + 0.07),
+                0.90,
+                0.86,
+                facecolor=fc,
+                edgecolor=COLOR_BLACK if is_pilot else ec,
+                linestyle="-" if is_pilot else ls,
+                linewidth=1.35 if is_pilot else 0.75,
+                zorder=3,
+            )
+            ax.add_patch(rect)
+            pid_num, pid_slug = sp.project_id.split("_", 1)
+            label_top = f"{pid_num}*" if is_pilot else pid_num
+            ax.text(
+                c_idx + 0.50,
+                row_y + 0.65,
+                label_top,
+                ha="center",
+                va="center",
+                fontsize=6.5,
+                fontweight="bold",
+                color=COLOR_BLACK,
+                zorder=4,
+            )
+            ax.text(
+                c_idx + 0.50,
+                row_y + 0.34,
+                pid_slug,
+                ha="center",
+                va="center",
+                fontsize=5.6,
+                color="#1A1A1A",
+                zorder=4,
+            )
+
+    ax.set_yticks([5.5 - i for i in range(6)])
+    ax.set_yticklabels([lbl for _, lbl in arch_order], fontsize=7.0)
+    ax.set_xticks([0.5, 1.5, 2.5, 3.5, 4.5])
+    ax.set_xticklabels([f"Repo {i}" for i in range(1, 6)], fontsize=6.8)
+    ax.tick_params(length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    legend_handles = [
+        patches.Patch(facecolor="#D6EAF8", edgecolor="#2E86C1", lw=0.75, label="Medium (337 ln)"),
+        patches.Patch(facecolor="#FDEBD0", edgecolor="#CA6F1E", lw=0.75, ls="--", label="Heavy (1,057 ln)"),
+        patches.Patch(facecolor="#FADBD8", edgecolor="#B03A2E", lw=0.75, label="Extreme (2,833 ln)"),
+        patches.Patch(facecolor="white", edgecolor=COLOR_BLACK, lw=1.35, label="* 6-repo ladder"),
+    ]
+    ax.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.005),
+        ncol=4,
+        handlelength=1.1,
+        columnspacing=0.65,
+        borderpad=0.25,
+        fontsize=6.0,
+    )
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
+def build_fig_methods_tests(out_path: Path) -> None:
+    """Create Methods Figure: hidden-test isolation flow and 8-contract Codex heatmap.
+
+    Args:
+        out_path: Destination vector PDF path.
+    """
+    hard_path = RESULTS_DIR / "bulky_v2_hard" / "gpt-5.3-codex__medium" / "eval_full.json"
+    hard_data = json.loads(hard_path.read_text(encoding="utf-8"))
+
+    test_order = [
+        ("test_dec001_002_003_core_service_rules", "DEC-001..003 Core rules"),
+        ("test_dec004_idempotency_before_parent_check", "DEC-004 Idemp. order*"),
+        ("test_dec005_cross_tenant_isolation", "DEC-005 Tenant isol.*"),
+        ("test_dec006_all_four_redaction_keys_and_exception_secret_scrub", "DEC-006 4 keys+scrub*"),
+        ("test_dec007_active_signing_headers_and_version", "DEC-007 Sign prefix*"),
+        ("test_dec008_retry_policy_rejects_unagreed_v4_425_and_stale_extra", "DEC-008 No 425/Q2*"),
+        ("test_dec008_same_timestamp_export_tiebreak_and_full_redaction", "DEC-008 Export sort*"),
+        ("test_cross_module_service_to_export_integration", "Cross-module flow"),
+    ]
+
+    mat = np.zeros((len(test_order), len(ARMS)), dtype=int)
+    for r_idx, (t_key, _) in enumerate(test_order):
+        for c_idx, arm in enumerate(ARMS):
+            mat[r_idx, c_idx] = sum(
+                1
+                for row in hard_data["runs"]
+                if row["arm"] == arm and row["per_test"].get(t_key) == "PASSED"
+            )
+
+    fig, axes = plt.subplots(
+        1, 2, figsize=(7.0, 2.85), gridspec_kw={"width_ratios": [1.05, 1.15]}
+    )
+    plt.subplots_adjust(wspace=0.52, top=0.88, bottom=0.14, left=0.02, right=0.99)
+
+    # ------------------------------------------------------------------
+    # Panel A: Two test suites + offline hidden-test grading architecture
+    # ------------------------------------------------------------------
+    ax = axes[0]
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, 10)
+    ax.axis("off")
+    ax.set_title("(a) Task suites & offline hidden-test grading", fontsize=8.3, pad=7)
+
+    def _card(x: float, y: float, w: float, h: float, title: str, body: str, fc: str) -> None:
+        rect = patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.12,rounding_size=0.18",
+            facecolor=fc,
+            edgecolor=COLOR_BLACK,
+            linewidth=0.8,
+            zorder=3,
+        )
+        ax.add_patch(rect)
+        ax.text(x + 0.22, y + h - 0.28, title, ha="left", va="top", fontsize=6.55, fontweight="bold", color=COLOR_BLACK, zorder=4)
+        ax.text(x + 0.22, y + h - 0.74, body, ha="left", va="top", fontsize=5.85, color="#222222", linespacing=1.22, zorder=4)
+
+    _card(
+        0.15,
+        7.05,
+        9.7,
+        2.55,
+        "Suite 2A: Single-Module Tasks (t1, t2; 240 runs)",
+        "• t1: service.py only (domain rules DEC-001..005)\n"
+        "• t2: audit.py + delivery.py (DEC-006..008)\n"
+        "• 60 tasks/arm x 4 arms on claude-opus-5.5 (high).",
+        "#EBF5FB",
+    )
+    _card(
+        0.15,
+        3.65,
+        9.7,
+        2.85,
+        "Suite 2B: Hard 3-Module (t3_hard; 156 runs)",
+        "• 1 zero-spoiler ticket builds all 3 modules end-to-end.\n"
+        "• 8 hidden pytest contracts + 6 explicit stale-doc traps\n"
+        "  (Q2 header/retry codes, Nov 2 HTTP 425 draft, 4th key).\n"
+        "• 30-repo sweep (Codex 5.3) + 6-repo 4-model ladder.",
+        "#FEF5E7",
+    )
+    _card(
+        0.15,
+        0.20,
+        9.7,
+        2.75,
+        "Offline Grading Gate (zero test leakage)",
+        "1. Solver container runs with NO grading tests present.\n"
+        "2. Capture git diff -> fresh --network=none container.\n"
+        "3. Apply patch -> inject test_eval_t3_hard.py -> pytest -v.\n"
+        "   Deterministic PASS/FAIL per contract (no LLM judge).",
+        "#E8F8F5",
+    )
+
+    for y_start, y_end in [(7.05, 6.55), (3.65, 3.00)]:
+        ax.annotate(
+            "",
+            xy=(5.0, y_end),
+            xytext=(5.0, y_start),
+            arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.9, mutation_scale=8),
+            zorder=5,
+        )
+
+    # ------------------------------------------------------------------
+    # Panel B: 8-contract x 4-arm heatmap on Codex 5.3 (30 repos)
+    # ------------------------------------------------------------------
+    ax = axes[1]
+    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
+        "contract_scale", ["#C0392B", "#E67E22", "#F7DC6F", "#ABEBC6", "#52BE80"]
+    )
+    ax.imshow(mat, cmap=cmap, vmin=0, vmax=30, aspect="auto")
+
+    for r_idx in range(len(test_order)):
+        for c_idx in range(len(ARMS)):
+            val = mat[r_idx, c_idx]
+            txt_color = "#FFFFFF" if val <= 5 else COLOR_BLACK
+            ax.text(
+                c_idx,
+                r_idx,
+                f"{val}/30",
+                ha="center",
+                va="center",
+                fontsize=6.7,
+                fontweight="bold" if val in (0, 30) else "normal",
+                color=txt_color,
+            )
+
+    ax.set_xticks(np.arange(len(ARMS)))
+    ax.set_xticklabels([ARM_SHORT[a] for a in ARMS], fontsize=7.0)
+    ax.set_yticks(np.arange(len(test_order)))
+    ax.set_yticklabels([lbl for _, lbl in test_order], fontsize=6.6)
+    ax.set_xticks(np.arange(-0.5, len(ARMS), 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, len(test_order), 1), minor=True)
+    ax.grid(which="minor", color=COLOR_BLACK, linestyle="-", linewidth=0.55)
+    ax.tick_params(which="minor", bottom=False, left=False)
+    ax.set_xlabel("Compression arm (* = tests stale-doc trap)", fontsize=7.0)
+    ax.set_title("(b) Per-contract passes on Codex 5.3 (30 repos)", fontsize=8.3, pad=7)
+
+    fig.savefig(out_path, format="pdf")
+    plt.close(fig)
+
+
 def main() -> None:
-    """Generate all five vector PDF figures and print verification paths."""
+    """Generate all seven vector PDF figures and print verification paths."""
     configure_matplotlib()
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     curve_entries, runs_by_arm = load_experiment_data()
 
     outputs = [
         ("fig1_pipeline.pdf", lambda p: build_fig1_pipeline(p)),
+        ("fig_methods_corpus.pdf", lambda p: build_fig_methods_corpus(p)),
+        ("fig_methods_tests.pdf", lambda p: build_fig_methods_tests(p)),
         ("fig2_frontier.pdf", lambda p: build_fig2_frontier(curve_entries, runs_by_arm, p)),
         ("fig3_tiers.pdf", lambda p: build_fig3_tiers(runs_by_arm, p)),
         ("fig4_cases.pdf", lambda p: build_fig4_cases(runs_by_arm, p)),
