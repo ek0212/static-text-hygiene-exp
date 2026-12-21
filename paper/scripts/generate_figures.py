@@ -53,11 +53,26 @@ ARM_SHORT: Dict[str, str] = {
     "cleaned_10x": "10x",
 }
 
+# Pastel fill palette (very light fills with crisp dark borders & black text)
+PASTEL_BLUE = "#D9ECFF"
+PASTEL_YELLOW = "#FFF3C4"
+PASTEL_GREEN = "#D9F3E4"
+PASTEL_RED = "#FADBD8"
+PASTEL_GRAY = "#ECEFF2"
+
+# High-contrast accent strokes for borders, lines, and markers
+ACCENT_BLUE = "#1B5E9A"
+ACCENT_YELLOW = "#8A6200"
+ACCENT_GREEN = "#1B6B42"
+ACCENT_RED = "#9E2A2B"
+COLOR_BLACK = "#111111"
+COLOR_GRAY = "#525252"
+
 MODELS: Tuple[str, ...] = ("gpt-5.3-codex", "claude-opus-5.5", "gemini-4-neon")
 MODEL_META: Dict[str, Tuple[str, str, str, str]] = {
-    "gpt-5.3-codex": ("GPT-5.3-Codex (OpenAI)", "#D55E00", "-", "s"),
-    "claude-opus-5.5": ("Claude Opus 5.5 (Anthropic)", "#0072B2", "-", "o"),
-    "gemini-4-neon": ("Gemini 4 Neon (Google)", "#009E73", "-", "^"),
+    "gpt-5.3-codex": ("GPT-5.3-Codex (OpenAI)", ACCENT_RED, "-", "s"),
+    "claude-opus-5.5": ("Claude Opus 5.5 (Anthropic)", ACCENT_BLUE, "--", "o"),
+    "gemini-4-neon": ("Gemini 4 Neon (Google)", ACCENT_GREEN, "-.", "^"),
 }
 MODEL_SHORT: Dict[str, str] = {
     "gpt-5.3-codex": "GPT-5.3-Codex",
@@ -67,9 +82,9 @@ MODEL_SHORT: Dict[str, str] = {
 
 TIERS: Tuple[str, ...] = ("medium", "heavy", "extreme")
 TIER_META: Dict[str, Tuple[str, str, str, str]] = {
-    "medium": ("Medium clutter (337 lines)", "#0072B2", ":", "o"),
-    "heavy": ("Heavy clutter (1,057 lines)", "#E69F00", "--", "s"),
-    "extreme": ("Extreme clutter (2,833 lines)", "#D55E00", "-", "^"),
+    "medium": ("Medium clutter (337 lines)", ACCENT_BLUE, ":", "o"),
+    "heavy": ("Heavy clutter (1,057 lines)", ACCENT_YELLOW, "--", "s"),
+    "extreme": ("Extreme clutter (2,833 lines)", ACCENT_RED, "-", "^"),
 }
 
 ARCHETYPE_ORDER: Tuple[str, ...] = (
@@ -88,13 +103,6 @@ ARCHETYPE_LABELS: Dict[str, str] = {
     "ratelimit": "Rate limit",
     "flags": "Feature flags",
 }
-
-COLOR_BLACK = "#000000"
-COLOR_GRAY = "#595959"
-COLOR_BLUE = "#0072B2"
-COLOR_TEAL = "#009E73"
-COLOR_ORANGE = "#D55E00"
-COLOR_AMBER = "#E69F00"
 
 
 # ---------------------------------------------------------------------------
@@ -196,8 +204,8 @@ def build_fig1_pipeline() -> Path:
         (
             0.8,
             22.4,
-            "#FFF4EC",
-            COLOR_ORANGE,
+            PASTEL_RED,
+            ACCENT_RED,
             "1. 30 Messy Repos",
             "6 service types x 5 repos\n"
             "3 starting clutter tiers:\n"
@@ -208,8 +216,8 @@ def build_fig1_pipeline() -> Path:
         (
             26.0,
             22.6,
-            "#EEF6FB",
-            COLOR_BLUE,
+            PASTEL_BLUE,
+            ACCENT_BLUE,
             "2. One-Time Cleanup",
             "Run static-text-hygiene\n"
             "at 3 line-cut caps:\n"
@@ -220,8 +228,8 @@ def build_fig1_pipeline() -> Path:
         (
             51.4,
             22.6,
-            "#EEF9F5",
-            COLOR_TEAL,
+            PASTEL_GREEN,
+            ACCENT_GREEN,
             "3. Three Equal Models",
             "Uniform medium effort:\n"
             "- GPT-5.3-Codex (360)\n"
@@ -232,8 +240,8 @@ def build_fig1_pipeline() -> Path:
         (
             76.8,
             22.4,
-            "#F5F5F5",
-            COLOR_BLACK,
+            PASTEL_YELLOW,
+            ACCENT_YELLOW,
             "4. Offline Grading",
             "No internet sandbox\n"
             "Per model & doc arm:\n"
@@ -244,21 +252,20 @@ def build_fig1_pipeline() -> Path:
     ]
 
     for x, w, fc, ec, title, body in boxes:
-        rect = patches.FancyBboxPatch(
+        rect = patches.Rectangle(
             (x, 4.2),
             w,
             24.0,
-            boxstyle="round,pad=0.35,rounding_size=0.8",
             facecolor=fc,
-            edgecolor=ec,
-            linewidth=1.2,
+            edgecolor=COLOR_BLACK,
+            linewidth=0.95,
         )
         ax.add_patch(rect)
-        ax.text(x + w / 2.0, 26.0, title, ha="center", va="top", fontsize=8.4, fontweight="bold", color=COLOR_BLACK)
-        ax.plot([x + 0.9, x + w - 0.9], [22.6, 22.6], color=ec, linewidth=0.7, alpha=0.65)
+        ax.text(x + w / 2.0, 26.2, title, ha="center", va="top", fontsize=8.4, fontweight="bold", color=COLOR_BLACK)
+        ax.plot([x + 0.9, x + w - 0.9], [22.8, 22.8], color=ec, linewidth=1.0)
         ax.text(
             x + 0.9,
-            21.3,
+            21.5,
             body,
             ha="left",
             va="top",
@@ -305,7 +312,8 @@ def build_fig_methods_corpus(manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.6, 3.45), gridspec_kw={"width_ratios": [1.05, 1.0]})
 
     y = np.arange(len(ARCHETYPE_ORDER))
-    tier_colors = {"medium": COLOR_BLUE, "heavy": COLOR_AMBER, "extreme": COLOR_ORANGE}
+    tier_colors = {"medium": PASTEL_BLUE, "heavy": PASTEL_YELLOW, "extreme": PASTEL_RED}
+    tier_hatches = {"medium": "", "heavy": "///", "extreme": "..."}
     tier_labels = {
         "medium": "Medium (337 lines)",
         "heavy": "Heavy (1,057 lines)",
@@ -323,7 +331,8 @@ def build_fig_methods_corpus(manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -
             height=0.58,
             color=tier_colors[tier],
             edgecolor=COLOR_BLACK,
-            linewidth=0.65,
+            linewidth=0.75,
+            hatch=tier_hatches[tier],
             label=tier_labels[tier],
         )
         for bar, val, l0 in zip(bars, counts, left_acc):
@@ -336,7 +345,8 @@ def build_fig_methods_corpus(manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -
                     va="center",
                     fontsize=8.2,
                     fontweight="bold",
-                    color="white" if tier != "heavy" else COLOR_BLACK,
+                    color=COLOR_BLACK,
+                    bbox=dict(boxstyle="square,pad=0.12", facecolor=tier_colors[tier], edgecolor="none", alpha=0.85),
                 )
         left_acc += counts
 
@@ -356,9 +366,12 @@ def build_fig_methods_corpus(manifest_by_arm: Dict[str, List[Dict[str, Any]]]) -
         statistics.mean(r["after_md_lines"] for r in manifest_by_arm["cleaned_5x"]),
         statistics.mean(r["after_md_lines"] for r in manifest_by_arm["cleaned_10x"]),
     ]
-    arm_colors = ["#8C8C8C", COLOR_BLUE, COLOR_TEAL, "#117733"]
+    arm_colors = [PASTEL_RED, PASTEL_YELLOW, PASTEL_BLUE, PASTEL_GREEN]
+    arm_hatches = ["...", "///", "\\\\\\", ""]
     x = np.arange(len(ARMS))
-    bars_r = ax_r.bar(x, arm_lines, width=0.55, color=arm_colors, edgecolor=COLOR_BLACK, linewidth=0.75)
+    bars_r = ax_r.bar(x, arm_lines, width=0.55, color=arm_colors, edgecolor=COLOR_BLACK, linewidth=0.8)
+    for bar, h in zip(bars_r, arm_hatches):
+        bar.set_hatch(h)
 
     for idx, (bar, val) in enumerate(zip(bars_r, arm_lines)):
         if idx == 0:
@@ -409,8 +422,8 @@ def build_fig_methods_tests() -> Path:
         (
             1.0,
             30.5,
-            "#EEF6FB",
-            COLOR_BLUE,
+            PASTEL_BLUE,
+            ACCENT_BLUE,
             "Standard Tasks: t1 & t2",
             "60 tasks/arm/model (720 runs)\n"
             "- 2 single-file tasks per repo\n"
@@ -422,8 +435,8 @@ def build_fig_methods_tests() -> Path:
         (
             34.7,
             30.5,
-            "#FFF4EC",
-            COLOR_ORANGE,
+            PASTEL_RED,
+            ACCENT_RED,
             "Hard Stress Tasks: t3_hard",
             "30 tasks/arm/model (360 runs)\n"
             "- 1 full 3-file build per repo\n"
@@ -435,8 +448,8 @@ def build_fig_methods_tests() -> Path:
         (
             68.4,
             30.6,
-            "#EEF9F5",
-            COLOR_TEAL,
+            PASTEL_GREEN,
+            ACCENT_GREEN,
             "Identical 3-Model Parity",
             "360 runs x 3 models = 1,080\n"
             "- GPT-5.3-Codex (medium)\n"
@@ -448,19 +461,18 @@ def build_fig_methods_tests() -> Path:
     ]
 
     for x, w, fc, ec, title, body in cards:
-        rect = patches.FancyBboxPatch(
+        rect = patches.Rectangle(
             (x, 5.8),
             w,
             28.5,
-            boxstyle="round,pad=0.35,rounding_size=0.8",
             facecolor=fc,
-            edgecolor=ec,
-            linewidth=1.2,
+            edgecolor=COLOR_BLACK,
+            linewidth=0.95,
         )
         ax.add_patch(rect)
-        ax.text(x + w / 2.0, 32.3, title, ha="center", va="top", fontsize=9.0, fontweight="bold", color=COLOR_BLACK)
-        ax.plot([x + 1.1, x + w - 1.1], [28.7, 28.7], color=ec, linewidth=0.75, alpha=0.65)
-        ax.text(x + 1.3, 27.2, body, ha="left", va="top", fontsize=7.9, color=COLOR_BLACK, linespacing=1.42)
+        ax.text(x + w / 2.0, 32.5, title, ha="center", va="top", fontsize=9.0, fontweight="bold", color=COLOR_BLACK)
+        ax.plot([x + 1.1, x + w - 1.1], [28.9, 28.9], color=ec, linewidth=1.0)
+        ax.text(x + 1.3, 27.4, body, ha="left", va="top", fontsize=7.9, color=COLOR_BLACK, linespacing=1.42)
 
     ax.text(
         50.0,
@@ -638,13 +650,13 @@ def build_fig3_tiers(summary: Dict[str, Any], manifest_by_arm: Dict[str, List[Di
         ax_l.text(0.03, ys[0] + dy0, f"{ys[0]:.1f}k", ha="left", va="center", fontsize=7.5, color=color, fontweight="bold")
 
     ax_l.annotate(
-        "All 3 clutter tiers flatten\nto ~38.4k–39.9k tokens",
+        "All 3 clutter tiers flatten\nto ~38.4k-39.9k tokens",
         xy=(3.0, 39.2),
         xytext=(1.85, 30.2),
         fontsize=7.6,
         color=COLOR_BLACK,
         ha="center",
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#F5F5F5", edgecolor=COLOR_GRAY, lw=0.7),
+        bbox=dict(boxstyle="square,pad=0.35", facecolor=PASTEL_YELLOW, edgecolor=COLOR_BLACK, lw=0.75),
         arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.9),
     )
 
@@ -671,11 +683,11 @@ def build_fig3_tiers(summary: Dict[str, Any], manifest_by_arm: Dict[str, List[Di
     pb_10x = [c10_cost / (-g[1]["cleaned_10x"]["mean_token_delta"]) for g in groups]
     pb_2x = [c2_cost / (-g[1]["cleaned_2x"]["mean_token_delta"]) for g in groups]
 
-    b1 = ax_r.barh(y - h / 2, pb_10x, height=h, color=COLOR_TEAL, edgecolor=COLOR_BLACK, linewidth=0.7, label="Deep clean (10x)")
-    b2 = ax_r.barh(y + h / 2, pb_2x, height=h, color="#A6CEE3", edgecolor=COLOR_BLACK, linewidth=0.7, label="Light clean (2x)")
+    b1 = ax_r.barh(y - h / 2, pb_10x, height=h, color=PASTEL_GREEN, edgecolor=COLOR_BLACK, linewidth=0.8, label="Deep clean (10x)")
+    b2 = ax_r.barh(y + h / 2, pb_2x, height=h, color=PASTEL_BLUE, edgecolor=COLOR_BLACK, linewidth=0.8, hatch="///", label="Light clean (2x)")
 
     for bar, val in zip(b1, pb_10x):
-        ax_r.text(val + 0.28, bar.get_y() + bar.get_height() / 2.0, f"{val:.1f} tasks", va="center", ha="left", fontsize=7.5, fontweight="bold")
+        ax_r.text(val + 0.28, bar.get_y() + bar.get_height() / 2.0, f"{val:.1f} tasks", va="center", ha="left", fontsize=7.5, fontweight="bold", color=COLOR_BLACK)
     for bar, val in zip(b2, pb_2x):
         ax_r.text(val + 0.28, bar.get_y() + bar.get_height() / 2.0, f"{val:.1f} tasks", va="center", ha="left", fontsize=7.4, color=COLOR_GRAY)
 
@@ -728,8 +740,11 @@ def build_fig4_cases(summary: Dict[str, Any]) -> Path:
     top8 = sorted(proj_stats)[:8]
     y = np.arange(len(top8))
     vals = [-row[0] for row in top8]
-    colors = [COLOR_ORANGE if row[2] == "extreme" else (COLOR_AMBER if row[2] == "heavy" else COLOR_BLUE) for row in top8]
-    bars = ax_l.barh(y, vals, height=0.62, color=colors, edgecolor=COLOR_BLACK, linewidth=0.7)
+    colors = [PASTEL_RED if row[2] == "extreme" else (PASTEL_YELLOW if row[2] == "heavy" else PASTEL_BLUE) for row in top8]
+    hatches = ["..." if row[2] == "extreme" else ("///" if row[2] == "heavy" else "") for row in top8]
+    bars = ax_l.barh(y, vals, height=0.62, color=colors, edgecolor=COLOR_BLACK, linewidth=0.8)
+    for bar, h in zip(bars, hatches):
+        bar.set_hatch(h)
 
     for bar, (pct, _pid, _tier, bp, cp) in zip(bars, top8):
         ax_l.text(
@@ -751,11 +766,10 @@ def build_fig4_cases(summary: Dict[str, Any]) -> Path:
     ax_l.set_title("(a) Top 8 Repos by Token Savings", loc="left", pad=8)
     clean_axes(ax_l, grid_axis="x")
 
-    # Put 3-tier clutter legend cleanly below x-axis with zero bar overlap
     tier_handles = [
-        patches.Patch(facecolor=COLOR_ORANGE, edgecolor=COLOR_BLACK, lw=0.6, label="Extreme (2,833)"),
-        patches.Patch(facecolor=COLOR_AMBER, edgecolor=COLOR_BLACK, lw=0.6, label="Heavy (1,057)"),
-        patches.Patch(facecolor=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.6, label="Medium (337)"),
+        patches.Patch(facecolor=PASTEL_RED, edgecolor=COLOR_BLACK, lw=0.75, hatch="...", label="Extreme (2,833)"),
+        patches.Patch(facecolor=PASTEL_YELLOW, edgecolor=COLOR_BLACK, lw=0.75, hatch="///", label="Heavy (1,057)"),
+        patches.Patch(facecolor=PASTEL_BLUE, edgecolor=COLOR_BLACK, lw=0.75, label="Medium (337)"),
     ]
     ax_l.legend(handles=tier_handles, frameon=False, loc="upper center", bbox_to_anchor=(0.48, -0.22), ncol=3, fontsize=7.0, columnspacing=0.9)
 
@@ -766,10 +780,10 @@ def build_fig4_cases(summary: Dict[str, Any]) -> Path:
     docs_b = [summary["by_model"][m]["all"]["by_arm"]["before"]["mean_doc_reads"] for m in MODELS]
     docs_c = [summary["by_model"][m]["all"]["by_arm"]["cleaned_10x"]["mean_doc_reads"] for m in MODELS]
 
-    r1 = ax_r.bar(x - 1.5 * w, turns_b, width=w, color="#A6A6A6", edgecolor=COLOR_BLACK, lw=0.65, label="AI turns (Before)")
-    r2 = ax_r.bar(x - 0.5 * w, turns_c, width=w, color=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.65, label="AI turns (10x clean)")
-    r3 = ax_r.bar(x + 0.5 * w, docs_b, width=w, color="#F4C7A3", edgecolor=COLOR_BLACK, lw=0.65, label="Docs opened (Before)")
-    r4 = ax_r.bar(x + 1.5 * w, docs_c, width=w, color=COLOR_TEAL, edgecolor=COLOR_BLACK, lw=0.65, label="Docs opened (10x clean)")
+    r1 = ax_r.bar(x - 1.5 * w, turns_b, width=w, color=PASTEL_RED, edgecolor=COLOR_BLACK, lw=0.75, hatch="///", label="AI turns (Before)")
+    r2 = ax_r.bar(x - 0.5 * w, turns_c, width=w, color=PASTEL_BLUE, edgecolor=COLOR_BLACK, lw=0.75, label="AI turns (10x clean)")
+    r3 = ax_r.bar(x + 0.5 * w, docs_b, width=w, color=PASTEL_YELLOW, edgecolor=COLOR_BLACK, lw=0.75, hatch="...", label="Docs opened (Before)")
+    r4 = ax_r.bar(x + 1.5 * w, docs_c, width=w, color=PASTEL_GREEN, edgecolor=COLOR_BLACK, lw=0.75, label="Docs opened (10x clean)")
 
     for group_bars in (r1, r2, r3, r4):
         for b in group_bars:
@@ -825,13 +839,22 @@ def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
 
     x = np.arange(len(labels)) * 1.18
     w = 0.38
-    b_std = ax_l.bar(x - w / 2 - 0.02, std_save, width=w, color="#A6CEE3", edgecolor=COLOR_BLACK, lw=0.75, label="Standard tasks (t1+t2)")
-    b_hrd = ax_l.bar(x + w / 2 + 0.02, hard_save, width=w, color=COLOR_BLUE, edgecolor=COLOR_BLACK, lw=0.75, label="Hard 3-file tasks (t3_hard)")
+    b_std = ax_l.bar(x - w / 2 - 0.02, std_save, width=w, color=PASTEL_BLUE, edgecolor=COLOR_BLACK, lw=0.8, hatch="///", label="Standard tasks (t1+t2)")
+    b_hrd = ax_l.bar(x + w / 2 + 0.02, hard_save, width=w, color=PASTEL_GREEN, edgecolor=COLOR_BLACK, lw=0.8, label="Hard 3-file tasks (t3_hard)")
 
     for bar, val in zip(b_std, std_save):
-        ax_l.text(bar.get_x() + bar.get_width() / 2.0, val - 3.2, f"-{val:.1f}%", ha="center", va="center", fontsize=6.2, color=COLOR_BLACK)
+        ax_l.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val - 3.6,
+            f"-{val:.1f}%",
+            ha="center",
+            va="center",
+            fontsize=6.2,
+            color=COLOR_BLACK,
+            bbox=dict(boxstyle="square,pad=0.14", facecolor=PASTEL_BLUE, edgecolor="none", alpha=0.92),
+        )
     for bar, val in zip(b_hrd, hard_save):
-        ax_l.text(bar.get_x() + bar.get_width() / 2.0, val + 0.9, f"-{val:.1f}%", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=COLOR_BLUE)
+        ax_l.text(bar.get_x() + bar.get_width() / 2.0, val + 0.9, f"-{val:.1f}%", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=ACCENT_GREEN)
 
     ax_l.set_xticks(x)
     ax_l.set_xticklabels(labels)
@@ -848,7 +871,7 @@ def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
         ("test_dec006_all_four_redaction_keys_and_exception_secret_scrub", "4 secret redaction keys (DEC-006)"),
         ("test_dec008_same_timestamp_export_tiebreak_and_full_redaction", "Same-time export sort (DEC-008)"),
         ("test_cross_module_service_to_export_integration", "3-file end-to-end wiring"),
-        ("test_dec001_002_003_core_service_rules", "Core schema & codes (DEC-001–3)"),
+        ("test_dec001_002_003_core_service_rules", "Core schema & codes (DEC-001-3)"),
         ("test_dec005_cross_tenant_isolation", "Tenant isolation (DEC-005)"),
         ("test_dec004_idempotency_before_parent_check", "Duplicate-ID order (DEC-004)"),
     ]
@@ -859,7 +882,13 @@ def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
         for i, (key, _) in enumerate(contracts):
             mat[i, j] = int(fb.get(key, 0))
 
-    im = ax_r.imshow(mat, cmap="YlOrRd", vmin=0, vmax=30, aspect="auto")
+    # Pastel green (0 fails) -> pastel yellow (low/mid fails) -> pastel red (high fails) with black text
+    from matplotlib.colors import LinearSegmentedColormap
+    pastel_cmap = LinearSegmentedColormap.from_list(
+        "pastel_gyr",
+        [(0.0, PASTEL_GREEN), (0.04, PASTEL_YELLOW), (0.55, "#FDE0B6"), (1.0, "#F2B5B0")],
+    )
+    im = ax_r.imshow(mat, cmap=pastel_cmap, vmin=0, vmax=30, aspect="auto")
     for i in range(len(contracts)):
         for j in range(len(ARMS)):
             v = mat[i, j]
@@ -871,8 +900,12 @@ def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
                 va="center",
                 fontsize=7.8,
                 fontweight="bold" if v > 0 else "normal",
-                color="white" if v >= 16 else COLOR_BLACK,
+                color=COLOR_BLACK,
             )
+    ax_r.set_xticks(np.arange(len(ARMS) + 1) - 0.5, minor=True)
+    ax_r.set_yticks(np.arange(len(contracts) + 1) - 0.5, minor=True)
+    ax_r.grid(which="minor", color=COLOR_BLACK, linestyle="-", linewidth=0.55)
+    ax_r.tick_params(which="minor", bottom=False, left=False)
 
     ax_r.set_xticks(np.arange(len(ARMS)))
     ax_r.set_xticklabels([ARM_SHORT[a] for a in ARMS])
