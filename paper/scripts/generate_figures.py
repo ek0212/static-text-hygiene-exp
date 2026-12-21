@@ -87,6 +87,13 @@ TIER_META: Dict[str, Tuple[str, str, str, str]] = {
     "extreme": ("Extreme clutter (2,833 lines)", ACCENT_RED, "-", "^"),
 }
 
+# Verified Standard-tier public API rates (USD per 1M tokens, accessed 2026-12-21)
+API_RATES: Dict[str, Dict[str, float]] = {
+    "gpt-5.3-codex": {"in": 1.75, "cache": 0.175, "out": 14.00},
+    "claude-opus-5.5": {"in": 4.00, "cache": 0.20, "out": 20.00},
+    "gemini-4-neon": {"in": 3.00, "cache": 0.15, "out": 15.00},
+}
+
 ARCHETYPE_ORDER: Tuple[str, ...] = (
     "ledger",
     "webhook",
@@ -926,12 +933,183 @@ def build_fig5_hard_stress(summary: Dict[str, Any]) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Figure 10: Per-Task & Per-Working-Task Dollar Cost Across Compression & Clutter
+# ---------------------------------------------------------------------------
+
+
+def _run_usd(run: Dict[str, Any], cache_frac: float = 0.0) -> float:
+    """Compute API cost in USD for one benchmark run.
+
+    Args:
+        run: Single run record from ``parity_3model_medium_summary.json``.
+        cache_frac: Fraction of prompt tokens served at cached-input pricing.
+
+    Returns:
+        Total task API cost in USD.
+    """
+    rates = API_RATES[run["model"]]
+    eff_in = (1.0 - cache_frac) * rates["in"] + cache_frac * rates["cache"]
+    return (run["prompt_tokens"] / 1e6) * eff_in + (run["output_tokens"] / 1e6) * rates["out"]
+
+
+def build_fig6_costs(summary: Dict[str, Any]) -> Path:
+    """Build Figure 10: Working-task cost by compression and savings by clutter tier.
+
+    Args:
+        summary: Loaded ``parity_3model_medium_summary.json`` dictionary.
+
+    Returns:
+        Path to ``fig6_costs.pdf``.
+    """
+    runs: List[Dict[str, Any]] = summary["runs"]
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.8, 3.85), gridspec_kw={"width_ratios": [1.08, 1.05]})
+
+    # Panel A: Cost per working (passing) task across all 4 compression levels
+    x = np.arange(len(ARMS))
+    model_ys: Dict[str, List[float]] = {}
+    for model in MODELS:
+        label, color, ls, marker = MODEL_META[model]
+        ys = []
+        for arm in ARMS:
+            subset = [r for r in runs if r["model"] == model and r["arm"] == arm]
+            total_usd = sum(_run_usd(r, 0.0) for r in subset)
+            n_pass = sum(1 for r in subset if r["passed"])
+            ys.append(total_usd / n_pass)
+        model_ys[model] = ys
+        ax_l.plot(x, ys, color=color, linestyle=ls, marker=marker, markersize=5.8, linewidth=2.0, label=label)
+
+    pooled_ys = []
+    for arm in ARMS:
+        subset = [r for r in runs if r["arm"] == arm]
+        pooled_ys.append(sum(_run_usd(r, 0.0) for r in subset) / sum(1 for r in subset if r["passed"]))
+    ax_l.plot(
+        x,
+        pooled_ys,
+        color=COLOR_BLACK,
+        linestyle="--",
+        marker="D",
+        markersize=4.8,
+        linewidth=1.9,
+        label="3-Model Average",
+    )
+
+    # Left-side starting labels
+    ax_l.text(0.08, model_ys["gpt-5.3-codex"][0] + 0.03, "$1.11", ha="left", va="bottom", fontsize=7.6, fontweight="bold", color=ACCENT_RED, parse_math=False)
+    ax_l.text(0.07, model_ys["claude-opus-5.5"][0] + 0.055, "$0.49", ha="left", va="bottom", fontsize=7.2, fontweight="bold", color=ACCENT_BLUE, parse_math=False)
+    ax_l.text(0.07, model_ys["gemini-4-neon"][0] - 0.055, "$0.46", ha="left", va="top", fontsize=7.2, fontweight="bold", color=ACCENT_GREEN, parse_math=False)
+
+    # Mid-curve Codex values showing immediate drop at Light 2x
+    ax_l.text(1.0, model_ys["gpt-5.3-codex"][1] - 0.055, "$0.19", ha="center", va="top", fontsize=7.2, fontweight="bold", color=ACCENT_RED, parse_math=False)
+    ax_l.text(2.0, model_ys["gpt-5.3-codex"][2] - 0.055, "$0.18", ha="center", va="top", fontsize=7.2, fontweight="bold", color=ACCENT_RED, parse_math=False)
+
+    # Right-edge direct end labels (zero line crossings)
+    ax_l.text(3.09, 0.485, "$0.43 (-13%)", ha="left", va="center", fontsize=7.2, fontweight="bold", color=ACCENT_BLUE, parse_math=False)
+    ax_l.text(3.09, 0.412, "$0.42 (-9%)", ha="left", va="center", fontsize=7.2, fontweight="bold", color=ACCENT_GREEN, parse_math=False)
+    ax_l.text(3.09, 0.335, "$0.34 (-33%)", ha="left", va="center", fontsize=7.2, fontweight="bold", color=COLOR_BLACK, parse_math=False)
+    ax_l.text(3.09, 0.171, "$0.17 (-85%)", ha="left", va="center", fontsize=7.4, fontweight="bold", color=ACCENT_RED, parse_math=False)
+
+    ax_l.text(
+        1.78,
+        0.74,
+        "3-Model Avg: $0.52 -> $0.34 (-33%)\nCodex drops 6.5x per working task",
+        ha="center",
+        va="center",
+        fontsize=7.0,
+        color=COLOR_BLACK,
+        parse_math=False,
+        bbox=dict(boxstyle="round,pad=0.28", facecolor=PASTEL_GRAY, edgecolor=COLOR_BLACK, lw=0.7),
+    )
+
+    ax_l.set_xticks(x)
+    ax_l.set_xticklabels([ARM_LABELS[a] for a in ARMS])
+    ax_l.set_xlim(-0.18, 3.88)
+    ax_l.set_ylim(0.0, 1.28)
+    ax_l.set_yticks([0.0, 0.25, 0.50, 0.75, 1.00, 1.25])
+    ax_l.set_yticklabels(["$0.00", "$0.25", "$0.50", "$0.75", "$1.00", "$1.25"])
+    ax_l.set_ylabel("Uncached USD per passing task")
+    ax_l.set_title("(a) Cost per Working Task Across Compression Levels", loc="left", pad=8)
+    clean_axes(ax_l, grid_axis="y")
+    ax_l.legend(frameon=False, loc="upper right", fontsize=6.9)
+
+    # Panel B: Raw per-task dollar savings (3-model avg, uncached) across 3 clutter tiers x 3 cleanups
+    clean_arms = ("cleaned_2x", "cleaned_5x", "cleaned_10x")
+    clean_meta = {
+        "cleaned_2x": ("Light clean (2.1x)", PASTEL_BLUE, ACCENT_BLUE, "///"),
+        "cleaned_5x": ("Medium clean (5.7x)", PASTEL_YELLOW, ACCENT_YELLOW, "..."),
+        "cleaned_10x": ("Deep clean (14.2x)", PASTEL_GREEN, ACCENT_GREEN, ""),
+    }
+    tier_labels = ["Medium clutter\n(337 lines)", "Heavy clutter\n(1,057 lines)", "Extreme clutter\n(2,833 lines)"]
+    tx = np.arange(len(TIERS)) * 1.15
+    w = 0.29
+
+    for idx, arm in enumerate(clean_arms):
+        label, fc, ec, hatch = clean_meta[arm]
+        saves_usd = []
+        saves_pct = []
+        for tier in TIERS:
+            b_sub = [r for r in runs if r["bloat_tier"] == tier and r["arm"] == "before"]
+            a_sub = [r for r in runs if r["bloat_tier"] == tier and r["arm"] == arm]
+            b_mean = statistics.mean(_run_usd(r, 0.0) for r in b_sub)
+            a_mean = statistics.mean(_run_usd(r, 0.0) for r in a_sub)
+            saves_usd.append(b_mean - a_mean)
+            saves_pct.append((b_mean - a_mean) / b_mean * 100.0)
+        offset = (idx - 1) * (w + 0.025)
+        bars = ax_r.bar(
+            tx + offset,
+            saves_usd,
+            width=w,
+            color=fc,
+            edgecolor=COLOR_BLACK,
+            lw=0.8,
+            hatch=hatch,
+            label=label,
+        )
+        for bar, usd, pct in zip(bars, saves_usd, saves_pct):
+            ax_r.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                usd + 0.0018,
+                f"-{pct:.1f}%",
+                ha="center",
+                va="bottom",
+                fontsize=6.6,
+                fontweight="bold" if arm == "cleaned_10x" else "normal",
+                color=ec if arm == "cleaned_10x" else COLOR_BLACK,
+            )
+
+    ax_r.text(
+        0.02,
+        0.74,
+        "Deep (10x) at Extreme clutter:\nOpus saves $0.086/task (-16.9%)\nGemini saves $0.081/task (-16.3%)",
+        transform=ax_r.transAxes,
+        ha="left",
+        va="top",
+        fontsize=6.9,
+        color=COLOR_BLACK,
+        parse_math=False,
+        bbox=dict(boxstyle="round,pad=0.3", facecolor=PASTEL_GREEN, edgecolor=ACCENT_GREEN, lw=0.75),
+    )
+
+    ax_r.set_xticks(tx)
+    ax_r.set_xticklabels(tier_labels)
+    ax_r.set_ylim(0.0, 0.074)
+    ax_r.set_yticks([0.0, 0.02, 0.04, 0.06])
+    ax_r.set_yticklabels(["$0.00", "$0.02", "$0.04", "$0.06"])
+    ax_r.set_ylabel("Uncached USD saved per task (3-model avg)")
+    ax_r.set_title("(b) Dollar Savings Grow 5x With Starting Clutter", loc="left", pad=8)
+    clean_axes(ax_r, grid_axis="y")
+    ax_r.legend(frameon=False, loc="upper left", fontsize=7.0)
+
+    fig.tight_layout(w_pad=1.8)
+    return save_pdf(fig, "fig6_costs.pdf")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    """Regenerate all 7 vector PDF figures from the unified 3-model parity dataset."""
+    """Regenerate all 8 vector PDF figures from the unified 3-model parity dataset."""
     configure_style()
     summary, manifest_by_arm = load_data()
     outputs = [
@@ -942,6 +1120,7 @@ def main() -> None:
         build_fig3_tiers(summary, manifest_by_arm),
         build_fig4_cases(summary),
         build_fig5_hard_stress(summary),
+        build_fig6_costs(summary),
     ]
     for path in outputs:
         print(f"Wrote {path} ({path.stat().st_size:,} bytes)")
