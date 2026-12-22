@@ -1104,12 +1104,346 @@ def build_fig6_costs(summary: Dict[str, Any]) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Figure 7: Plugging Static Text Hygiene into eves-agent-ecosystem
+# ---------------------------------------------------------------------------
+
+
+def build_fig_ecosystem() -> Path:
+    """Build Figure 7: Architecture of eves-agent-ecosystem with hygiene_check.
+
+    Renders the execution graph, background harnesses, untracked local state,
+    external services, and human-in-the-loop consent boundaries as a true
+    vector PDF diagram.
+
+    Returns:
+        Path to ``fig_ecosystem.pdf``.
+    """
+    fig, ax = plt.subplots(figsize=(9.8, 5.0))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(-3.0, 50.5)
+    ax.axis("off")
+
+    def draw_container(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        title: str,
+        fc: str,
+        ec: str = COLOR_BLACK,
+        ls: str = "-",
+        lw: float = 0.9,
+        title_color: str = COLOR_BLACK,
+    ) -> None:
+        box = patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.35,rounding_size=0.8",
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=lw,
+            linestyle=ls,
+            zorder=1,
+        )
+        ax.add_patch(box)
+        ax.text(
+            x + 1.0,
+            y + h - 1.15,
+            title,
+            ha="left",
+            va="top",
+            fontsize=7.3,
+            fontweight="bold",
+            color=title_color,
+            zorder=3,
+        )
+
+    def draw_node(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        title: str,
+        subtitle: str,
+        fc: str,
+        ec: str = COLOR_BLACK,
+        lw: float = 0.95,
+        rounding: float = 0.65,
+        ls: str = "-",
+        title_color: str = COLOR_BLACK,
+    ) -> None:
+        box = patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle=f"round,pad=0.18,rounding_size={rounding}",
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=lw,
+            linestyle=ls,
+            zorder=4,
+        )
+        ax.add_patch(box)
+        ax.text(
+            x + w / 2.0,
+            y + h * 0.68,
+            title,
+            ha="center",
+            va="center",
+            fontsize=7.4,
+            fontweight="bold",
+            color=title_color,
+            zorder=5,
+        )
+        ax.text(
+            x + w / 2.0,
+            y + h * 0.28,
+            subtitle,
+            ha="center",
+            va="center",
+            fontsize=6.25,
+            color=COLOR_BLACK,
+            linespacing=1.18,
+            zorder=5,
+        )
+
+    def arrow(
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        label: str = "",
+        lx: float = 0.0,
+        ly: float = 0.0,
+        rad: float = 0.0,
+        style: str = "-|>",
+        color: str = COLOR_BLACK,
+        lw: float = 0.85,
+        label_fc: str = "white",
+    ) -> None:
+        ax.annotate(
+            "",
+            xy=(x2, y2),
+            xytext=(x1, y1),
+            arrowprops=dict(
+                arrowstyle=style,
+                color=color,
+                lw=lw,
+                shrinkA=0,
+                shrinkB=0,
+                connectionstyle=f"arc3,rad={rad}",
+                mutation_scale=8.5,
+            ),
+            zorder=6,
+        )
+        if label:
+            ax.text(
+                lx,
+                ly,
+                label,
+                ha="center",
+                va="center",
+                fontsize=5.85,
+                color=color,
+                zorder=7,
+                bbox=dict(boxstyle="square,pad=0.12", facecolor=label_fc, edgecolor="none", alpha=0.92),
+            )
+
+    # Outer containers
+    draw_container(17.8, 3.6, 60.4, 42.6, "Local Ecosystem (eves-agent-ecosystem)", "#FAFBFD", COLOR_BLACK, lw=1.0)
+    draw_container(19.2, 24.4, 57.6, 19.0, "Execution & Feedback Graph", "#F1F6FB", ACCENT_BLUE, lw=0.85, title_color=ACCENT_BLUE)
+    draw_container(45.2, 4.9, 31.6, 16.0, "Background Harnesses", "#FFFDF4", ACCENT_YELLOW, lw=0.85, title_color=ACCENT_YELLOW)
+    draw_container(81.0, 4.9, 18.2, 38.5, "External Services\n(env / CLI auth)", "#F7F8FA", COLOR_GRAY, ls="--", lw=0.85, title_color=COLOR_GRAY)
+
+    # Human Developer (left pill)
+    draw_node(
+        1.0,
+        30.4,
+        14.0,
+        8.6,
+        "Human Developer",
+        "Final judgment\n& consent",
+        PASTEL_RED,
+        ec=ACCENT_RED,
+        lw=1.15,
+        rounding=2.4,
+        title_color=ACCENT_RED,
+    )
+
+    # Execution & Feedback Graph nodes
+    draw_node(20.6, 33.8, 11.0, 6.8, "think", "N parallel\nthinkers", PASTEL_BLUE, ec=ACCENT_BLUE)
+    draw_node(34.8, 33.8, 11.2, 6.8, "code", "Edits & curated\nskills", PASTEL_BLUE, ec=ACCENT_BLUE)
+    draw_node(49.2, 33.8, 11.2, 6.8, "verify", "Tests &\nprivacy_scan", PASTEL_YELLOW, ec=ACCENT_YELLOW)
+    draw_node(
+        63.6,
+        33.4,
+        12.0,
+        7.5,
+        "hygiene",
+        "hygiene_check\n(compression cap)",
+        PASTEL_GREEN,
+        ec=ACCENT_GREEN,
+        lw=1.5,
+        title_color=ACCENT_GREEN,
+    )
+    draw_node(31.8, 25.3, 17.0, 4.8, "reflect", "loop-memory (local only)", PASTEL_GRAY, ec=COLOR_BLACK)
+
+    # Untracked Local State (bottom-left inside Local Ecosystem)
+    draw_node(
+        19.6,
+        6.2,
+        22.2,
+        12.0,
+        "Untracked Local State",
+        "graph.json, locks, receipts\n(ephemeral notes stay out of Git)",
+        PASTEL_GRAY,
+        ec=COLOR_GRAY,
+        lw=1.0,
+        ls="--",
+    )
+
+    # Background Harnesses stacked cleanly (top: pr-author, bottom: pr-reviewer)
+    draw_node(46.8, 13.0, 25.8, 5.5, "pr-author", "Worktrees, sweep, merge waves", PASTEL_YELLOW, ec=ACCENT_YELLOW)
+    draw_node(46.8, 5.9, 25.8, 5.5, "pr-reviewer", "Read-only safe_git & consensus", PASTEL_YELLOW, ec=ACCENT_YELLOW)
+
+    # External Services nodes
+    draw_node(82.6, 26.8, 15.0, 8.6, "Messaging MCP", "Slack, WhatsApp,\nDiscord, etc.", PASTEL_GRAY, ec=COLOR_GRAY)
+    draw_node(82.6, 6.8, 15.0, 9.6, "Git Forge", "GitHub or\ncustom CLI", PASTEL_GRAY, ec=COLOR_GRAY)
+
+    # --- Edges inside Execution & Feedback Graph ---
+    arrow(15.2, 36.8, 20.4, 36.8, "starts task", 17.8, 38.4)
+    arrow(31.8, 37.2, 34.6, 37.2, "advisory", 33.2, 38.7)
+    arrow(46.2, 37.8, 49.0, 37.8, "checks", 47.6, 39.2)
+    arrow(49.0, 35.4, 46.2, 35.4, "fail", 47.6, 33.9, color=ACCENT_RED)
+    arrow(60.6, 37.2, 63.4, 37.2, "diff", 62.0, 38.7)
+    # hygiene -> code (clean top arc inside Graph)
+    arrow(66.5, 41.1, 40.4, 40.8, "fixes stale text", 53.5, 42.5, rad=0.12, color=ACCENT_GREEN, label_fc="#F1F6FB")
+
+    # reflect -> think and reflect -> verify
+    arrow(31.6, 27.7, 26.0, 33.6, "tightens checklists", 25.6, 29.8, rad=-0.12, label_fc="#F1F6FB")
+    arrow(49.0, 27.7, 54.4, 33.6, "updates checks", 54.4, 29.8, rad=0.12, label_fc="#F1F6FB")
+
+    # --- Graph <-> State & Harnesses <-> State ---
+    arrow(28.0, 24.2, 28.0, 18.4, "reads/writes", 28.0, 21.4, style="<|-|>", color=COLOR_GRAY, label_fc="#FAFBFD")
+    arrow(42.0, 12.2, 45.0, 12.2, "locks", 43.5, 13.8, style="<|-|>", color=COLOR_GRAY, label_fc="#FAFBFD")
+
+    # --- Hygiene <-> pr-author (clean vertical pair) ---
+    arrow(66.0, 33.2, 66.0, 18.7, "opens/updates PR", 62.2, 22.8, color=ACCENT_GREEN, label_fc="#FAFBFD")
+    arrow(69.2, 18.7, 69.2, 33.2, "re-checks", 69.2, 27.0, color=ACCENT_BLUE, label_fc="#F1F6FB")
+
+    # --- pr-reviewer -> hygiene (clean vertical right-side corridor at x=74.6) ---
+    ax.plot([72.8, 74.6, 74.6], [10.0, 10.0, 32.8], color=ACCENT_GREEN, lw=0.9, zorder=6)
+    ax.annotate("", xy=(74.6, 33.2), xytext=(74.6, 31.8), arrowprops=dict(arrowstyle="-|>", color=ACCENT_GREEN, lw=0.9, mutation_scale=8.5), zorder=6)
+    ax.text(
+        74.6,
+        22.8,
+        "hygiene\nlens",
+        ha="center",
+        va="center",
+        fontsize=5.65,
+        color=ACCENT_GREEN,
+        zorder=7,
+        bbox=dict(boxstyle="square,pad=0.10", facecolor="#FAFBFD", edgecolor="none", alpha=0.95),
+    )
+
+    # --- Harnesses -> reflect (clean orthogonal routing, zero crossing) ---
+    arrow(60.2, 18.7, 46.8, 25.1, "outcomes", 55.2, 22.8, color=COLOR_GRAY, label_fc="#FAFBFD")
+    ax.plot([46.6, 45.8, 45.8, 41.2], [8.5, 8.5, 22.2, 24.8], color=COLOR_GRAY, lw=0.82, zorder=6)
+    ax.annotate("", xy=(40.7, 25.1), xytext=(42.0, 24.1), arrowprops=dict(arrowstyle="-|>", color=COLOR_GRAY, lw=0.82, mutation_scale=8.0), zorder=6)
+    ax.text(
+        42.6,
+        22.8,
+        "overrides",
+        ha="center",
+        va="center",
+        fontsize=5.7,
+        color=COLOR_GRAY,
+        zorder=7,
+        bbox=dict(boxstyle="square,pad=0.10", facecolor="#FAFBFD", edgecolor="none", alpha=0.95),
+    )
+
+    # --- Harnesses <-> External Services (zero box crossings!) ---
+    arrow(72.8, 17.2, 82.4, 29.8, "decision alerts", 79.4, 24.5, rad=-0.06, color=COLOR_GRAY, label_fc="white")
+    arrow(72.8, 14.6, 82.4, 14.6, "polls & pushes", 79.4, 15.8, color=COLOR_BLACK, label_fc="white")
+    arrow(82.4, 9.6, 72.8, 9.6, "read-only diff", 79.4, 10.9, color=COLOR_BLACK, label_fc="white")
+    arrow(72.8, 7.2, 82.4, 7.2, "post (consent)", 79.4, 6.0, color=ACCENT_GREEN, label_fc="white")
+
+    # --- Human outer rails (zero crossing!) ---
+    # Messaging MCP -> Human (top outer rail, clears 'External Services' header at x=95.8)
+    ax.plot([95.8, 95.8, 8.0, 8.0], [35.6, 48.6, 48.6, 39.6], color=ACCENT_RED, lw=0.95, zorder=6)
+    ax.annotate("", xy=(8.0, 39.2), xytext=(8.0, 40.8), arrowprops=dict(arrowstyle="-|>", color=ACCENT_RED, lw=0.95, mutation_scale=9), zorder=6)
+    ax.text(
+        49.0,
+        48.6,
+        "Messaging MCP notifies Human Developer (alerts & review receipts)",
+        ha="center",
+        va="center",
+        fontsize=6.35,
+        color=ACCENT_RED,
+        zorder=7,
+        bbox=dict(boxstyle="square,pad=0.18", facecolor="white", edgecolor="none"),
+    )
+
+    # Human -> Untracked Local State (clean orthogonal drop on left)
+    ax.plot([10.5, 10.5, 19.0], [30.2, 12.2, 12.2], color=COLOR_BLACK, lw=0.9, zorder=6)
+    ax.annotate("", xy=(19.4, 12.2), xytext=(18.2, 12.2), arrowprops=dict(arrowstyle="-|>", color=COLOR_BLACK, lw=0.9, mutation_scale=8.5), zorder=6)
+    ax.text(
+        10.5,
+        21.2,
+        "records\noverrides",
+        ha="center",
+        va="center",
+        fontsize=5.9,
+        color=COLOR_BLACK,
+        zorder=7,
+        bbox=dict(boxstyle="square,pad=0.14", facecolor="white", edgecolor="none"),
+    )
+
+    # Human -> pr-reviewer (clean bottom outer rail)
+    ax.plot([5.0, 5.0, 59.7, 59.7], [30.2, 1.5, 1.5, 5.3], color=ACCENT_GREEN, lw=0.95, zorder=6)
+    ax.annotate("", xy=(59.7, 5.7), xytext=(59.7, 4.4), arrowprops=dict(arrowstyle="-|>", color=ACCENT_GREEN, lw=0.95, mutation_scale=9), zorder=6)
+    ax.text(
+        33.0,
+        1.5,
+        "Human approves receipt -> pr-reviewer posts to Git Forge",
+        ha="center",
+        va="center",
+        fontsize=6.35,
+        color=ACCENT_GREEN,
+        zorder=7,
+        bbox=dict(boxstyle="square,pad=0.18", facecolor="white", edgecolor="none"),
+    )
+
+    # Legend centered cleanly below the diagram
+    legend_handles = [
+        patches.Patch(facecolor=PASTEL_BLUE, edgecolor=ACCENT_BLUE, lw=0.8, label="LLM reason/edit"),
+        patches.Patch(facecolor=PASTEL_YELLOW, edgecolor=ACCENT_YELLOW, lw=0.8, label="Deterministic check / harness"),
+        patches.Patch(facecolor=PASTEL_GREEN, edgecolor=ACCENT_GREEN, lw=1.1, label="Static-text hygiene gate"),
+        patches.Patch(facecolor=PASTEL_GRAY, edgecolor=COLOR_GRAY, lw=0.8, ls="--", label="Untracked state / external"),
+    ]
+    ax.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.50, -0.025),
+        ncol=4,
+        frameon=False,
+        fontsize=6.4,
+        columnspacing=1.2,
+        handlelength=1.4,
+    )
+
+    fig.tight_layout(pad=0.2)
+    return save_pdf(fig, "fig_ecosystem.pdf")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 
 def main() -> None:
-    """Regenerate all 8 vector PDF figures from the unified 3-model parity dataset."""
+    """Regenerate all vector PDF figures from the unified 3-model parity dataset."""
     configure_style()
     summary, manifest_by_arm = load_data()
     outputs = [
@@ -1121,6 +1455,7 @@ def main() -> None:
         build_fig4_cases(summary),
         build_fig5_hard_stress(summary),
         build_fig6_costs(summary),
+        build_fig_ecosystem(),
     ]
     for path in outputs:
         print(f"Wrote {path} ({path.stat().st_size:,} bytes)")
