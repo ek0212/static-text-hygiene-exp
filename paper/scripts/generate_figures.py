@@ -202,23 +202,21 @@ def build_fig1_pipeline() -> Path:
     Returns:
         Path to ``fig1_pipeline.pdf``.
     """
-    fig, ax = plt.subplots(figsize=(8.6, 2.42))
+    fig, ax = plt.subplots(figsize=(9.4, 1.72))
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 32)
+    ax.set_ylim(0, 22)
     ax.axis("off")
 
     boxes = [
         (
-            0.8,
-            22.4,
+            0.6,
+            22.6,
             PASTEL_RED,
             ACCENT_RED,
             "1. 30 Messy Repos",
-            "6 service types x 5 repos\n"
-            "3 starting clutter tiers:\n"
+            "3 clutter tiers (10 each)\n"
             "337 / 1,057 / 2,833 lines\n"
-            "Old traps + live rules\n"
-            "(1,409 avg doc lines)",
+            "Avg: 1,409 doc lines",
         ),
         (
             26.0,
@@ -226,79 +224,63 @@ def build_fig1_pipeline() -> Path:
             PASTEL_BLUE,
             ACCENT_BLUE,
             "2. One-Time Cleanup",
-            "Run static-text-hygiene\n"
-            "at 3 line-cut caps:\n"
-            "2x (676), 5x (248), 10x (99)\n"
-            "Automated safety gates:\n"
-            "0 code edits, tests pass",
+            "Opus 5.5 (high) runs once\n"
+            "Freezes 2x, 5x, 10x docs\n"
+            "0 code edits (AST gate)",
         ),
         (
             51.4,
             22.6,
             PASTEL_GREEN,
             ACCENT_GREEN,
-            "3. Three Equal Models",
-            "Uniform medium effort:\n"
-            "- GPT-5.3-Codex (360)\n"
-            "- Claude Opus 5.5 (360)\n"
-            "- Gemini 4 Neon (360)\n"
-            "1,080 Docker runs total",
+            "3. Three Models",
+            "Codex, Opus 5.5, Gemini 4\n"
+            "All at medium effort\n"
+            "90 tasks x 4 arms (1,080)",
         ),
         (
             76.8,
-            22.4,
+            22.6,
             PASTEL_YELLOW,
             ACCENT_YELLOW,
             "4. Offline Grading",
-            "No internet sandbox\n"
-            "Per model & doc arm:\n"
-            "- 60 std tasks (t1, t2)\n"
-            "- 30 hard 3-file (t3)\n"
-            "Hidden tests + stats",
+            "No-internet Docker\n"
+            "60 std + 30 hard tasks\n"
+            "Hidden tests + tokens",
         ),
     ]
 
     for x, w, fc, ec, title, body in boxes:
         rect = patches.Rectangle(
-            (x, 4.2),
+            (x, 1.2),
             w,
-            24.0,
+            19.6,
             facecolor=fc,
             edgecolor=COLOR_BLACK,
             linewidth=0.95,
         )
         ax.add_patch(rect)
-        ax.text(x + w / 2.0, 26.2, title, ha="center", va="top", fontsize=8.4, fontweight="bold", color=COLOR_BLACK)
-        ax.plot([x + 0.9, x + w - 0.9], [22.8, 22.8], color=ec, linewidth=1.0)
+        ax.text(x + w / 2.0, 19.3, title, ha="center", va="top", fontsize=8.4, fontweight="bold", color=COLOR_BLACK)
+        ax.plot([x + 0.9, x + w - 0.9], [15.6, 15.6], color=ec, linewidth=1.0)
         ax.text(
-            x + 0.9,
-            21.5,
+            x + w / 2.0,
+            13.9,
             body,
-            ha="left",
+            ha="center",
             va="top",
-            fontsize=7.3,
+            fontsize=7.6,
             color=COLOR_BLACK,
-            linespacing=1.38,
+            linespacing=1.45,
         )
 
     for x_start, x_end in ((23.3, 25.9), (48.7, 51.3), (74.1, 76.7)):
         ax.annotate(
             "",
-            xy=(x_end, 16.2),
-            xytext=(x_start, 16.2),
-            arrowprops=dict(arrowstyle="-|>,head_width=0.26,head_length=0.42", color=COLOR_BLACK, lw=1.2),
+            xy=(x_end, 11.0),
+            xytext=(x_start, 11.0),
+            arrowprops=dict(arrowstyle="-|>,head_width=0.25,head_length=0.40", color=COLOR_BLACK, lw=1.15),
         )
 
-    ax.text(
-        50.0,
-        0.9,
-        "Strict 3-Model Parity: every model sees the exact same 30 repos, 4 doc versions, 90 prompts, Docker image, and offline grader.",
-        ha="center",
-        va="bottom",
-        fontsize=7.6,
-        color=COLOR_GRAY,
-        style="italic",
-    )
     return save_pdf(fig, "fig1_pipeline.pdf")
 
 
